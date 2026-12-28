@@ -3,7 +3,7 @@
 ## 📌 Overview
 Goal of this program is to automate the technical assessment of volleyball reception by analyzing video footage. Its core function is to objectively evaluate the quality and effectiveness of a player's reception based on computer vision analysis of ball trajectory, player positioning, and timing.
 
-![Five receptions graded from perfect to poor](examples/receptions.gif)
+![Six receptions graded, from perfect to an overpass](examples/receptions.gif)
 
 *Receptions graded by how close the pass gets to the setter's spot, using the zones from the [German league's scouting codebook](https://rtk.volleyball.sport-iat.de/fileadmin/user_upload/DVV-Volleyball/26-05-18_Codebook_2027.pdf). A preview: the touches were marked by hand, and grading isn't part of the program yet.*
 
