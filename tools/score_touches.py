@@ -14,6 +14,11 @@ from label import load_touches
 TOLERANCE = 5  # frames
 
 
+def marked_clips():
+    return [p.with_suffix("").with_suffix(".mp4") for folder in ("tests", "data/clips")
+            for p in sorted((ROOT / folder).glob("*.touches.json"))]
+
+
 def match(real, counted):
     """Pair real and counted touches in order: as many as possible, then as close as possible."""
     @cache
@@ -32,8 +37,7 @@ def match(real, counted):
 
 
 if __name__ == "__main__":
-    clips = [Path(p) for p in sys.argv[1:]] or [p.with_suffix("").with_suffix(".mp4")
-        for folder in ("tests", "data/clips") for p in sorted((ROOT / folder).glob("*.touches.json"))]
+    clips = [Path(p) for p in sys.argv[1:]] or marked_clips()
     found = total = false = right = typed = same_side = sided = 0
     for clip in clips:
         real = load_touches(clip.with_suffix(".touches.json"))
@@ -46,7 +50,7 @@ if __name__ == "__main__":
         extra = sorted(set(tracker.touches) - set(pairs.values()))
         print(f"{clip.name}: found {len(pairs)} of {len(real)}, missed {sorted(set(real) - set(pairs))}, false {extra}")
         kinds = dict(zip(tracker.touches, (kind for kind, _ in tracker.contacts)))
-        sides = dict(zip(tracker.touches, tracker.teams()))
+        sides = dict(zip(tracker.touches, tracker.teams))
         for a, b in sorted(pairs.items()):
             kind, side = real[a]
             if kind:
