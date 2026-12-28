@@ -1,12 +1,206 @@
-from ultralytics import YOLO
+import argparse
+import json
+import time
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from math import ceil
+from pathlib import Path
+from queue import Empty, Queue
+from threading import Event, Thread
+
 import cv2
 import numpy as np
-from collections import deque
+from ultralytics import YOLO
+
+MODEL_SIZE = (384, 640)  # height, width; 16:9-ish so no compute is wasted on padding
+
+# Touch counting
+# ponytail: tuned on three 1080p/30 fps clips. Scale by fps and resolution before using other formats.
+TOUCH_WINDOW = 7  # frames looked at on each side of a touch
+TOUCH_POINTS = 3  # ball positions needed on each side
+TOUCH_KINK = 25  # px/frame sudden change of velocity
+TOUCH_GAP = 6  # frames between touches
+TOUCH_ANGLE = 30  # degrees; a ball flying at the camera speeds up without turning
+MAX_SPEED = 110  # px/frame; anything faster is the tracker switching to another ball
+SERVE_KINK = 8  # a serve far from the camera looks soft
+LOW_CONFIDENCE = 0.1  # enough for a detection right where the ball should be
+STILL_FRAMES = 3  # something seen this often in one spot is not a ball in flight
+HELD_FRAMES = 20  # a ball seen this often in one spot is being held, not played
+NEAR_BALL = 32  # px; ball size when the server is on the camera's side
+NEAR_SERVE_Y = 540  # px from the top; a near-side serve is hit above this
+RALLY_TIMEOUT = 90  # frames without a touch before a new serve is needed
+
+# Court floor in metres, in click order: near-left, near-right, far-right, far-left
+COURT = np.array([[0, 0], [9, 0], [9, 18], [0, 18]], dtype=np.float32)
+
+
+def load_model(path):
+    """Load the OpenVINO version of a .pt model, exporting it on first use or after retraining."""
+    pt = Path(path)
+    exported = pt.with_name(pt.stem + "_openvino_model")
+    meta = exported / "metadata.yaml"
+    if not meta.exists() or meta.stat().st_mtime < pt.stat().st_mtime:
+        YOLO(path).export(format="openvino", imgsz=MODEL_SIZE)
+    model = YOLO(str(exported), task="detect")
+    model(np.zeros((*MODEL_SIZE, 3), np.uint8), imgsz=MODEL_SIZE, verbose=False)  # compile now, not on frame 1
+    return model
+
+
+def read_frames(cap):
+    """Yield frames decoded in a background thread; releases cap when done."""
+    # ponytail: never drops frames, so a live camera would lag if processing falls behind.
+    # Drop the oldest queued frame instead when adding camera input.
+    frames, stop = Queue(8), Event()
+
+    def work():
+        while not stop.is_set():
+            ok, frame = cap.read()
+            frames.put(frame if ok else None)
+            if not ok:
+                return
+
+    thread = Thread(target=work, daemon=True)
+    thread.start()
+    try:
+        while (frame := frames.get()) is not None:
+            yield frame
+    finally:
+        stop.set()
+        try:
+            while True:
+                frames.get_nowait()  # unblock a waiting put()
+        except Empty:
+            pass
+        thread.join()
+        cap.release()
+
+
+def stripes(frame, earlier):
+    """Share of moving pixels cut into 1-line stripes: about 0.08 for interlaced video, else under 0.01."""
+    now, before = (f[:, ::4, 1].astype(np.int16) for f in (frame, earlier))
+    above, line, below = now[:-2], now[1:-1], now[2:]
+    moving = np.abs(line - before[1:-1]) > 25
+    striped = (np.abs(above - line) > 25) & (np.abs(below - line) > 25) & (np.abs(above - below) < 12)
+    return (striped & moving).sum() / max(moving.sum(), 1)
+
+
+def court_file(video_path):
+    return Path(video_path).with_suffix(".court.json")
+
+
+def pick_court(frame, video_path):
+    """Let the user click the 4 court corners and save them next to the video."""
+    names = ["near-left", "near-right", "far-right", "far-left"]
+    points = []
+    window = "Court corners (Esc = cancel)"
+
+    def click(event, x, y, *_):
+        if event == cv2.EVENT_LBUTTONDOWN and len(points) < 4:
+            points.append([x, y])
+
+    cv2.namedWindow(window, cv2.WINDOW_NORMAL)
+    cv2.setMouseCallback(window, click)
+    while len(points) < 4:
+        view = frame.copy()
+        cv2.putText(view, f"Click the {names[len(points)]} corner", (30, 80),
+                    cv2.FONT_HERSHEY_SIMPLEX, 1.5, (0, 255, 255), 3)
+        for point in points:
+            cv2.circle(view, point, 8, (0, 0, 255), -1)
+        cv2.imshow(window, view)
+        if cv2.waitKey(20) & 0xFF == 27:
+            break
+    cv2.destroyWindow(window)
+    if len(points) == 4:
+        court_file(video_path).write_text(json.dumps(points))
+
+
+def court_position(corners, pixel):
+    """Pixel -> (x, y) metres. Only valid for points on the floor (feet, a landed ball)."""
+    matrix = cv2.getPerspectiveTransform(np.float32(corners), COURT)
+    return tuple(cv2.perspectiveTransform(np.float32([[pixel]]), matrix)[0, 0].tolist())
+
+
+def contact(points, frame):
+    """Ball velocity just before and after a frame, in px/frame, or None if too little is known.
+
+    Fits one flight curve (gravity included) whose velocity may jump at `frame`, so for an
+    ordinary arc both are about the same however fast the ball is.
+    """
+    points = np.array([p[:3] for p in points if abs(p[0] - frame) <= TOUCH_WINDOW], float)
+    if len(points) < 2 * TOUCH_POINTS:
+        return None
+    t, xy = points[:, 0] - frame, points[:, 1:]
+    speed = np.linalg.norm(np.diff(xy, axis=0), axis=1) / np.diff(t)
+    start, end = 0, len(t)
+    for i in np.flatnonzero(speed > MAX_SPEED):  # keep only the ball that is there at `frame`
+        if t[i + 1] <= 0:
+            start = i + 1
+        elif t[i] >= 0:
+            end = min(end, i + 1)
+        else:
+            return None
+    t, xy = t[start:end], xy[start:end]
+    if (t < 0).sum() < TOUCH_POINTS or (t > 0).sum() < TOUCH_POINTS:
+        return None
+    # Weak penalty on curvature: over a short window a kink and a bend look alike
+    basis = np.column_stack([np.ones_like(t), t, t ** 2, np.maximum(t, 0)])
+    fit = np.linalg.lstsq(np.vstack([basis, [0, 0, 30, 0]]), np.vstack([xy, [0, 0]]), rcond=None)[0]
+    return fit[1], fit[1] + fit[3]
+
+
+def is_serve(before, after, size, y):
+    """The toss falls almost straight down, then the hit sends the ball away.
+
+    From the far side the ball leaves sideways. From the near side it flies away from the
+    camera, so it just stops falling; it is large then, and too high up for a floor bounce.
+    """
+    far = before[1] > 3 and abs(before[0]) < before[1] / 2 and abs(after[0]) > 6 and after[1] < before[1]
+    near = (before[1] > 15 and abs(before[0]) < before[1] / 5 and after[1] < before[1] / 3
+            and size >= NEAR_BALL and y < NEAR_SERVE_Y)
+    return bool(far or near)
+
+
+def find_touches(points):
+    """[(frame, could be a serve), ...] from [(frame, x, y, size), ...] sorted by frame."""
+    if len(points) == 0:
+        return []
+    found = {}
+    for frame in range(int(points[0][0]), int(points[-1][0]) + 1):
+        velocities = contact(points, frame)
+        if velocities is None:
+            continue
+        before, after = velocities
+        kink = float(np.linalg.norm(after - before))
+        turn = np.degrees(np.arccos(np.clip(before @ after / (np.linalg.norm(before) * np.linalg.norm(after) + 1e-9), -1, 1)))
+        coming = [p for p in points if frame - TOUCH_WINDOW <= p[0] <= frame]
+        serve = is_serve(before, after, np.median([p[3] for p in coming]), coming[-1][2])
+        if turn >= TOUCH_ANGLE and kink >= (SERVE_KINK if serve else TOUCH_KINK):
+            found[frame] = kink, serve
+    touches = []
+    for frame in sorted(found, key=lambda f: found[f][0], reverse=True):
+        if all(abs(frame - other) >= TOUCH_GAP for other, _ in touches):
+            serve = any(found.get(frame + d, (0, False))[1] for d in range(-2, 3))
+            touches.append((frame, serve))
+    return sorted(touches)
+
 
 class BallTracker:
     def __init__(self, ball_model_path="models/yolo11n-volleyball.pt"):
         # Ball detection model
-        self.ball_model = YOLO(ball_model_path)
+        self.ball_model = load_model(ball_model_path)
+        self.last_center = None  # last real detection, centre of the search window
+        self.velocity = (0, 0)  # px/frame between the last real detections
+        self.frame_size = None
+        self.out_of_frame = None  # edge the ball left through: top, bottom, left or right
+        self.scan_index = 0
+        self.court_corners = None
+        self.striped_frames = 0  # frames that looked interlaced
+        self.checked_frame = None
+        self.frames_seen = 0
+        self.recent = deque(maxlen=60)  # ball positions seen in each of the last frames
+        self.path = deque(maxlen=60)  # (frame, x, y, size) of real detections, for finding touches
+        self.touches = []  # frame numbers (from 0) of touches and bounces, starting at a serve
+        self.serves = []  # the touches that started a rally
         
         # Ball tracking
         self.ball_history = {
@@ -29,10 +223,12 @@ class BallTracker:
         self.frame_count = 0
         self.total_detections = 0
         self.total_missed = 0
+        self.total_out = 0  # frames where the ball had left the picture
         
         # Thresholds
         self.MIN_CONFIDENCE = 0.3
         self.MAX_MISSED_FRAMES = 10  # how many frames without detection before we stop tracking
+        self.MAX_OUT_FRAMES = 90  # how long to wait for a ball that left the picture (3 s at 30 fps)
         self.SMOOTHING_FACTOR = 0.3  # for smoothing positions
         
     def predict_next_position(self):
@@ -92,41 +288,129 @@ class BallTracker:
         
         return stats
     
+    def search_window(self, width, height):
+        """Quarter-ish of the frame to search: around the ball, or the next scan tile if it is lost."""
+        w, h = width // 2, min(height, width * 3 // 10)
+        missed = self.ball_history['missed_frames']
+        if self.out_of_frame and missed % 2:
+            # Watch where it should come back; every other frame scans the rest of the picture
+            x = self.last_center[0] + self.velocity[0] * missed - w // 2
+            y = self.last_center[1] + self.velocity[1] * missed - h // 2
+            if self.out_of_frame in ("top", "bottom"):
+                y = 0 if self.out_of_frame == "top" else height - h
+            else:
+                x, y = (0 if self.out_of_frame == "left" else width - w), self.last_center[1] - h // 2
+        elif self.last_center and not self.out_of_frame:
+            # ponytail: a false detection (yellow shoe) can hold the window until it is missed
+            # for MAX_MISSED_FRAMES. Better training data is the fix.
+            x, y = self.last_center[0] - w // 2, self.last_center[1] - h // 2
+        else:
+            rows = ceil(height / h)
+            row, col = divmod(self.scan_index % (3 * rows), 3)
+            self.scan_index += 1
+            x, y = col * (width - w) // 2, row * (height - h) // max(1, rows - 1)
+        return int(min(max(x, 0), width - w)), int(min(max(y, 0), height - h)), w, h
+
+    def exit_edge(self):
+        """Edge the ball has crossed if it kept its last velocity, or None if still in the picture."""
+        if not self.last_center:
+            return None
+        missed = self.ball_history['missed_frames']
+        x = self.last_center[0] + self.velocity[0] * missed
+        y = self.last_center[1] + self.velocity[1] * missed
+        width, height = self.frame_size
+        if y < 0:
+            return "top"
+        if x < 0:
+            return "left"
+        if x >= width:
+            return "right"
+        if y >= height:
+            return "bottom"
+        return None
+
+    def choose_ball(self, found):
+        """Pick the ball in play from [(bbox, confidence), ...], or None."""
+        balls = [(np.array([(b[0] + b[2]) / 2, (b[1] + b[3]) / 2]), b, c) for b, c in found]
+        balls_before = list(self.recent)
+        self.recent.append([center for center, _, _ in balls])
+
+        def times_seen_here(center, bbox):
+            radius = 0.7 * max(bbox[2] - bbox[0], bbox[3] - bbox[1])
+            return sum(any(np.hypot(*(center - other)) < radius for other in frame) for frame in balls_before)
+
+        balls = [(center, b, c, times_seen_here(center, b)) for center, b, c in balls]
+        balls = [ball for ball in balls if ball[3] < HELD_FRAMES]
+        missed = self.ball_history['missed_frames']
+        if self.last_center and not self.out_of_frame:
+            gap = missed + 1
+            last = np.array(self.last_center)
+            expected = last + np.array(self.velocity) * gap
+            reach = MAX_SPEED * min(gap, 3)
+            near = []
+            for center, bbox, confidence, seen in balls:
+                off = np.hypot(*(center - expected))
+                on_path = off <= 25 * gap
+                # On its path a ball may be faint, or still (the top of an arc). Elsewhere it must
+                # be clear and moving, or it is probably a shoe.
+                if on_path or (confidence >= self.MIN_CONFIDENCE and seen < STILL_FRAMES
+                               and np.hypot(*(center - last)) <= reach):
+                    near.append((confidence - 0.5 * off / reach, bbox, confidence))
+            if near:
+                return max(near, key=lambda ball: ball[0])[1:]
+            if missed < 3:
+                return None  # more likely hidden for a moment than somewhere else
+        sure = [(b, c) for _, b, c, _ in balls if c >= self.MIN_CONFIDENCE]
+        return max(sure, key=lambda ball: ball[1], default=None)
+
     def detect_ball_in_frame(self, frame):
         """Wykryj piłkę w klatce"""
-        results = self.ball_model(frame, verbose=False, conf=self.MIN_CONFIDENCE)
-        
-        if results[0].boxes is not None and len(results[0].boxes) > 0:
-            # Take detection with highest confidence
-            best_idx = np.argmax([box.conf[0].cpu().item() for box in results[0].boxes])
-            best_box = results[0].boxes[best_idx]
-            
-            bbox = list(map(int, best_box.xyxy[0].cpu().numpy()))
-            confidence = best_box.conf[0].cpu().item()
-            
-            # Ball center
-            center_x = (bbox[0] + bbox[2]) // 2
-            center_y = (bbox[1] + bbox[3]) // 2
-            
-            # Size of bbox (for later analysis)
-            width = bbox[2] - bbox[0]
-            height = bbox[3] - bbox[1]
-            
-            self.total_detections += 1
-            self.ball_history['detection_confidence'].append(confidence)
-            
-            return {
-                'bbox': bbox,
-                'center': (center_x, center_y),
-                'confidence': confidence,
-                'size': (width, height),
-                'is_detected': True
-            }
-        
-        return {'is_detected': False}
+        self.frame_size = (frame.shape[1], frame.shape[0])
+        x0, y0, w, h = self.search_window(*self.frame_size)
+        if self.frames_seen % 5 == 0 and self.striped_frames < 3:
+            if self.checked_frame is not None and stripes(frame, self.checked_frame) > 0.05:
+                self.striped_frames += 1
+            self.checked_frame = frame.copy()  # the caller may draw on the original
+        self.frames_seen += 1
+
+        crop = frame[y0:y0 + h, x0:x0 + w]
+        if self.striped_frames >= 3:
+            crop = cv2.resize(crop[::2], (w, h))  # keep one of the two interlaced pictures
+        boxes = self.ball_model(crop, imgsz=MODEL_SIZE,
+                                verbose=False, conf=LOW_CONFIDENCE)[0].boxes
+        found = [([int(left) + x0, int(top) + y0, int(right) + x0, int(bottom) + y0], confidence)
+                 for (left, top, right, bottom), confidence in zip(boxes.xyxy.tolist(), boxes.conf.tolist())]
+        best = self.choose_ball(found)
+        if best is None:
+            return {'is_detected': False}
+        bbox, confidence = best
+
+        self.total_detections += 1
+        self.ball_history['detection_confidence'].append(confidence)
+
+        return {
+            'bbox': bbox,
+            'center': ((bbox[0] + bbox[2]) // 2, (bbox[1] + bbox[3]) // 2),
+            'confidence': confidence,
+            'size': (bbox[2] - bbox[0], bbox[3] - bbox[1]),
+            'is_detected': True
+        }
     
     def update_tracking(self, detection_result):
         if detection_result['is_detected']:
+            center, gap = detection_result['center'], self.ball_history['missed_frames'] + 1
+            if self.out_of_frame:
+                # Back in the picture: start a new path instead of joining it across the gap
+                for key in ('positions', 'velocities', 'smoothed_positions', 'trajectory'):
+                    self.ball_history[key].clear()
+            if self.last_center and not self.out_of_frame:
+                self.velocity = ((center[0] - self.last_center[0]) / gap,
+                                 (center[1] - self.last_center[1]) / gap)
+            else:
+                self.velocity = (0, 0)
+            self.out_of_frame = None
+            self.last_center = center
+
             # Reset missed frames counter
             self.ball_history['missed_frames'] = 0
             self.ball_history['is_tracking'] = True
@@ -154,6 +438,13 @@ class BallTracker:
         else:
             # No detection in this frame
             self.ball_history['missed_frames'] += 1
+            self.out_of_frame = self.out_of_frame or self.exit_edge()
+            if self.out_of_frame:
+                self.total_out += 1
+                self.ball_history['predicted_position'] = None
+                if self.ball_history['missed_frames'] > self.MAX_OUT_FRAMES:
+                    self.reset_tracking()
+                return
             self.total_missed += 1
             
             # If predicting and no detection for X frames
@@ -171,6 +462,9 @@ class BallTracker:
                     self.reset_tracking()
     
     def reset_tracking(self):
+        self.last_center = None
+        self.velocity = (0, 0)
+        self.out_of_frame = None
         self.ball_history['positions'].clear()
         self.ball_history['velocities'].clear()
         self.ball_history['trajectory'].clear()
@@ -204,6 +498,8 @@ class BallTracker:
         # Tracking status
         status_color = (0, 255, 0) if self.ball_history['is_tracking'] else (0, 0, 255)
         status_text = "TRACKING" if self.ball_history['is_tracking'] else "NOT TRACKING"
+        if self.out_of_frame:
+            status_color, status_text = (0, 165, 255), f"OUT OF FRAME ({self.out_of_frame})"
         cv2.putText(frame, f"Status: {status_text}", 
                    (stats_x + 10, stats_y + y_offset),
                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, status_color, 2)
@@ -245,6 +541,9 @@ class BallTracker:
                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, missed_color, 1)
             y_offset += line_height
         
+        if self.court_corners:
+            cv2.polylines(frame, [np.int32(self.court_corners)], True, (255, 255, 0), 2)
+
         # Draw detection/bbox if it exists
         if detection_result['is_detected']:
             bbox = detection_result['bbox']
@@ -300,10 +599,11 @@ class BallTracker:
             f"Frame: {self.frame_count}",
             f"Detections: {self.total_detections}",
             f"Missed: {self.total_missed}",
-            f"Detection rate: {self.total_detections/max(1, self.frame_count)*100:.1f}%"
+            f"Rally {len(self.serves)}: {sum(t >= self.serves[-1] for t in self.touches) if self.serves else 0} touches",
+            f"Detection rate: {self.total_detections/max(1, self.frame_count - self.total_out)*100:.1f}%"
         ]
         
-        y_offset_bottom = height - 120
+        y_offset_bottom = height - 125
         for stat in global_stats:
             cv2.putText(frame, stat, (width - 250, y_offset_bottom),
                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (200, 200, 200), 1)
@@ -323,32 +623,53 @@ class BallTracker:
         
         return frame
     
+    def count_touches(self, detection_result):
+        """Add touches once enough frames have passed to be sure (about 0.4 s)."""
+        now = self.frame_count - 1
+        if detection_result['is_detected']:
+            self.path.append((now, *detection_result['center'], max(detection_result['size'])))
+        while self.path and self.path[0][0] < now - 40:
+            self.path.popleft()
+        for frame, serve in find_touches(self.path):
+            last = self.touches[-1] if self.touches else None
+            if frame > now - TOUCH_WINDOW - TOUCH_GAP or (last is not None and frame < last + TOUCH_GAP):
+                continue
+            # ponytail: a set looks like a serve too, so if the real serve is missed the count
+            # starts at the set. Knowing where the players stand would settle it.
+            if last is None or frame - last > RALLY_TIMEOUT:
+                if not serve:
+                    continue
+                self.serves.append(frame)
+            self.touches.append(frame)
+
     def process_frame(self, frame):
         self.frame_count += 1
         
         detection_result = self.detect_ball_in_frame(frame)
         self.update_tracking(detection_result)
+        self.count_touches(detection_result)
         processed_frame = self.draw_tracking_info(frame.copy(), detection_result)
         
         return processed_frame
     
-    def run_tracking(self, video_path, output_path=None):
+    def run_tracking(self, video_path, output_path=None, show=True, pick_corners=False):
         """Uruchom śledzenie piłki na wideo"""
-        cap = cv2.VideoCapture(video_path)
+        # 2 decoder threads: the default takes cores away from the model
+        cap = cv2.VideoCapture(video_path, cv2.CAP_FFMPEG, [cv2.CAP_PROP_N_THREADS, 2])
         
         if not cap.isOpened():
             print(f"Nie można otworzyć wideo: {video_path}")
             return
         
         # Get video parameters
-        fps = int(cap.get(cv2.CAP_PROP_FPS))
+        fps = cap.get(cv2.CAP_PROP_FPS)
         width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
         total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
         
         print(f"=== BALL TRACKING ===")
         print(f"Video: {video_path}")
-        print(f"Size: {width}x{height}, FPS: {fps}, Frames: {total_frames}")
+        print(f"Size: {width}x{height}, FPS: {fps:.1f}, Frames: {total_frames}")
         print(f"Ball model: {self.ball_model.__class__.__name__}")
         print("Keys:")
         print("  'q' - quit")
@@ -357,27 +678,46 @@ class BallTracker:
         print("  's' - save frame")
         print("  '+'/- - increase/decrease confidence threshold")
         
+        if pick_corners:
+            ret, first = cap.read()
+            if ret:
+                pick_court(first, video_path)
+            cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+        if court_file(video_path).exists():
+            self.court_corners = json.loads(court_file(video_path).read_text())
+
         if output_path:
+            writer = ThreadPoolExecutor(1)  # encoding is slow, keep it off the main loop
             fourcc = cv2.VideoWriter_fourcc(*'mp4v')
             out = cv2.VideoWriter(output_path, fourcc, fps, (width, height))
         
         paused = False
+        frames = read_frames(cap)
+        paused_time = 0
+        start = time.perf_counter()
         
-        while cap.isOpened():
+        while True:
             if not paused:
-                ret, frame = cap.read()
-                if not ret:
+                frame = next(frames, None)
+                if frame is None:
                     break
 
                 processed_frame = self.process_frame(frame)
 
                 if output_path:
-                    out.write(processed_frame)
+                    writer.submit(out.write, processed_frame)
                 
-                cv2.imshow("Ball Tracking - Advanced", processed_frame)
+                if show:
+                    cv2.imshow("Ball Tracking - Advanced", processed_frame)
             
+            if not show:
+                continue
+
             # Key handling
-            key = cv2.waitKey(1 if not paused else 0) & 0xFF
+            waited = time.perf_counter()
+            key = (cv2.waitKey(0) if paused else cv2.pollKey()) & 0xFF  # waitKey(1) can sleep ~15 ms on Windows
+            if paused:
+                paused_time += time.perf_counter() - waited
             
             if key == ord('q'):
                 break
@@ -399,17 +739,23 @@ class BallTracker:
                 self.MIN_CONFIDENCE = max(0.1, self.MIN_CONFIDENCE - 0.05)
                 print(f"Confidence threshold: {self.MIN_CONFIDENCE:.2f}")
         
-        cap.release()
+        elapsed = time.perf_counter() - start - paused_time
+        frames.close()
         if output_path:
+            writer.shutdown()
             out.release()
-        cv2.destroyAllWindows()
+        if show:
+            cv2.destroyAllWindows()
         
         # Summary
         print("\n=== TRACKING SUMMARY ===")
-        print(f"Processed frames: {self.frame_count}")
+        print(f"Processed frames: {self.frame_count} ({self.frame_count / elapsed:.1f} FPS)")
         print(f"Ball detections: {self.total_detections}")
         print(f"Missed detections: {self.total_missed}")
-        print(f"Detection rate: {self.total_detections/max(1, self.frame_count)*100:.1f}%")
+        print(f"Out of frame: {self.total_out}")
+        print(f"Touches and bounces: {len(self.touches)} at frames {self.touches}")
+        print(f"Rallies: {len(self.serves)}, starting at frames {self.serves}")
+        print(f"Detection rate: {self.total_detections/max(1, self.frame_count - self.total_out)*100:.1f}%")
         
         if self.ball_history['velocities']:
             velocities = list(self.ball_history['velocities'])
@@ -421,11 +767,12 @@ class BallTracker:
 
 # RUN
 if __name__ == "__main__":
-    tracker = BallTracker(
-        ball_model_path="models/yolo11n-volleyball.pt"
-    )
-    
-    tracker.run_tracking(
-        video_path="tests/ex1.mp4",
-        output_path="examples/ball_tracking_output.mp4"  # optional
-    )
+    parser = argparse.ArgumentParser(description="Track the ball in a volleyball video")
+    parser.add_argument("video", nargs="?", default="tests/ex1.mp4")
+    parser.add_argument("-o", "--output", help="save the annotated video here")
+    parser.add_argument("--court", action="store_true", help="click the 4 court corners first")
+    parser.add_argument("--no-show", action="store_true", help="run without a window")
+    args = parser.parse_args()
+
+    BallTracker().run_tracking(args.video, args.output, show=not args.no_show,
+                               pick_corners=args.court)

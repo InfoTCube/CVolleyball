@@ -1,0 +1,42 @@
+"""Run: python tests/test_tools.py"""
+import random
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+import label
+from pick_frames import MIN_GAP, choose, classify
+
+
+def test_pick():
+    conf = [None] * 60
+    conf[10:20] = [0.9] * 10
+    conf[15] = 0.35
+    conf[50] = 0.8
+    out = [False] * 60
+    out[21] = True
+    groups = classify(conf, out)
+    assert 15 in groups["unsure"] and 50 in groups["suspicious"] and 22 in groups["missed"]
+    assert 21 in groups["random"] and 35 in groups["random"]  # out of frame / nothing nearby
+    picked = sorted(choose(groups, 8, random.Random(0)))
+    assert 0 < len(picked) <= 8
+    assert all(b - a >= MIN_GAP for a, b in zip(picked, picked[1:]))
+
+
+def test_save():
+    with tempfile.TemporaryDirectory() as folder:
+        label.DATA = Path(folder)
+        for name, boxes, split, expected in [("a_b_0000600_004", [[10, 20, 30, 60]] * 2, "val", "0 0.200000 0.400000 0.200000 0.400000\n" * 2),
+                                           ("a_b_0000150_004", [], "train", "")]:
+            image = Path(folder) / f"{name}.jpg"
+            image.touch()
+            moved, text = label.save(image, boxes, 100, 100)
+            assert moved.exists() and not image.exists() and moved.parent.name == split
+            assert text.read_text() == expected
+
+
+if __name__ == "__main__":
+    test_pick()
+    test_save()
+    print("ok")

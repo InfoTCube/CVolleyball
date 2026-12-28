@@ -1,0 +1,148 @@
+"""Label ball boxes, or mark the real touch times in a clip.
+
+python tools/label.py frames            boxes for the frames from pick_frames.py
+python tools/label.py touches clip.mp4  touch times, saved to clip.touches.json
+"""
+import argparse
+import json
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+DATA = Path(__file__).parents[1] / "data" / "ball"
+WINDOW = "Label"
+
+
+def text(image, line):
+    cv2.rectangle(image, (0, image.shape[0] - 45), (image.shape[1], image.shape[0]), (0, 0, 0), -1)
+    cv2.putText(image, line, (10, image.shape[0] - 14), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 255, 255), 2)
+
+
+def yolo_line(box, width, height):
+    x1, y1, x2, y2 = box
+    return f"0 {(x1 + x2) / 2 / width:.6f} {(y1 + y2) / 2 / height:.6f} {(x2 - x1) / width:.6f} {(y2 - y1) / height:.6f}\n"
+
+
+def split_of(name):
+    """Whole chunks go to train or val, so val never holds near-copies of training frames."""
+    return "val" if int(name.split("_")[-2]) // 150 % 5 == 4 else "train"
+
+
+def save(image_path, boxes, width, height):
+    split = split_of(image_path.stem)
+    images, labels = DATA / "images" / split, DATA / "labels" / split
+    images.mkdir(parents=True, exist_ok=True)
+    labels.mkdir(parents=True, exist_ok=True)
+    label = labels / f"{image_path.stem}.txt"
+    label.write_text("".join(yolo_line(box, width, height) for box in boxes))  # empty = no ball
+    return image_path.rename(images / image_path.name), label
+
+
+def draw_box(image, x, y):
+    """Zoom in around the click and let the user drag the box."""
+    size, zoom = 160, 5
+    x0 = min(max(x - size // 2, 0), image.shape[1] - size)
+    y0 = min(max(y - size // 2, 0), image.shape[0] - size)
+    crop = cv2.resize(image[y0:y0 + size, x0:x0 + size], None, fx=zoom, fy=zoom)
+    window = "Drag a box, SPACE = ok, C = cancel"
+    bx, by, bw, bh = cv2.selectROI(window, crop, showCrosshair=False)
+    try:
+        cv2.destroyWindow(window)
+    except cv2.error:
+        pass  # the user already closed it
+    if not bw or not bh:
+        return None
+    return [x0 + bx / zoom, y0 + by / zoom, x0 + (bx + bw) / zoom, y0 + (by + bh) / zoom]
+
+
+def label_frames():
+    todo = sorted((DATA / "todo").glob("*.jpg"))
+    if not todo:
+        print("Nothing to label. Run tools/pick_frames.py first.")
+        return
+    clicks, done, index = [], [], 0
+    cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
+    cv2.setMouseCallback(WINDOW, lambda e, x, y, *_: clicks.append((x, y)) if e == cv2.EVENT_LBUTTONDOWN else None)
+    while index < len(todo):
+        path = todo[index]
+        image = cv2.imdecode(np.fromfile(path, np.uint8), cv2.IMREAD_COLOR)
+        height, width = image.shape[:2]
+        guess = path.with_suffix(".txt")
+        boxes = [[float(v) for v in guess.read_text().split()]] if guess.exists() else []
+        clicks.clear()
+        while True:
+            view = image.copy()
+            for box in boxes:
+                x1, y1, x2, y2 = map(int, box)
+                cv2.rectangle(view, (x1 - 3, y1 - 3), (x2 + 3, y2 + 3), (0, 255, 0), 2)
+            text(view, f"{index + 1}/{len(todo)}  SPACE = {'save' if boxes else '(click a ball first)'}   "
+                       "click = add box   X = clear boxes   N = no ball   Z = undo   Esc = quit")
+            cv2.imshow(WINDOW, view)
+            key = cv2.waitKey(20) & 0xFF
+            if clicks:
+                box = draw_box(image, *clicks[-1])
+                boxes += [box] if box else []
+                clicks.clear()
+            elif (key == ord(" ") and boxes) or key == ord("n"):
+                done.append((path, *save(path, boxes if key == ord(" ") else [], width, height)))
+                index += 1
+                break
+            elif key == ord("x"):
+                boxes = []
+            elif key == ord("z") and done:
+                original, moved, label = done.pop()
+                moved.rename(original)
+                label.unlink()
+                index -= 1
+                break
+            elif key == 27:
+                return
+
+
+def label_touches(video):
+    cap = cv2.VideoCapture(str(video))
+    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    if not cap.isOpened() or total < 1:
+        raise SystemExit(f"Cannot open {video}")
+    output = video.with_suffix(".touches.json")
+    touches = set(json.loads(output.read_text())) if output.exists() else set()
+    cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
+    index, shown, frame = 0, -1, None
+    while True:
+        if index != shown:
+            if index != shown + 1:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, index)
+            ok, new = cap.read()
+            if ok:
+                frame = new
+            shown = index
+        view = frame.copy()
+        text(view, f"frame {index}/{total - 1}  touches: {len(touches)}   D/A = next/back (hold to play)   "
+                   "E/Q = 10 frames   SPACE = touch on/off   Esc = quit")
+        if index in touches:
+            cv2.rectangle(view, (0, 0), (view.shape[1] - 1, view.shape[0] - 1), (0, 0, 255), 20)
+        cv2.imshow(WINDOW, view)
+        key = cv2.waitKey(0) & 0xFF
+        step = {ord("d"): 1, ord("a"): -1, ord("e"): 10, ord("q"): -10}.get(key, 0)
+        index = min(max(index + step, 0), total - 1)
+        if key == ord(" "):
+            touches ^= {index}
+            output.write_text(json.dumps(sorted(touches)))
+        elif key == 27:
+            print(f"{len(touches)} touches in {output}")
+            return
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("mode", choices=["frames", "touches"])
+    parser.add_argument("video", nargs="?", type=Path)
+    args = parser.parse_args()
+    if args.mode == "frames":
+        label_frames()
+    elif args.video:
+        label_touches(args.video)
+    else:
+        parser.error("touches needs a video")
+    cv2.destroyAllWindows()

@@ -3,15 +3,26 @@
 ## 📌 Overview
 Goal of this program is to automate the technical assessment of volleyball reception by analyzing video footage. Its core function is to objectively evaluate the quality and effectiveness of a player's reception based on computer vision analysis of ball trajectory, player positioning, and timing.
 
-## 🏐 Ball Tracking Implementation
-The system's ball tracking is powered by a specialized YOLO  model specifically fine-tuned for detecting volleyballs. The approach was selected for its strong balance of high precision and recall, ensuring reliable detection across diverse game conditions like lighting, camera angles, and fast ball movement.
+![A rally with every touch counted](examples/touch_counting.gif)
 
-Source Model: The ball detection model (yolo11n-volleyball.pt) originates from the [jadidimohammad/volleyball-tracking](https://github.com/jadidimohammad/volleyball-tracking) repository on GitHub. This model was trained on the extensive "Volleyvision" dataset (~17,000 training images), making it highly accurate for volleyball-specific scenarios.
+*One rally, with the serve and all touches found automatically. The rings were added for this video; the live view shows the running count as text.*
 
-Why This Method?: Utilizing a pre-trained, sport-specific model provides a robust and accurate foundation for tracking, which is more effective and efficient than building a general-purpose tracker from scratch. This allows the project to focus on the higher-level analysis logic for reception grading.
+## ✅ What works now
+- **Ball tracking in real time on a laptop CPU:** about 30 FPS on 1080p video (Ryzen 5 PRO 4650U, no GPU).
+- **Touch counting:** each rally starts at the serve, then every touch and bounce is counted.
+- **Difficult footage:** handles the ball leaving the picture, spare balls held by ball kids, and interlaced video.
 
-#### Example
-![Ball-tracking-video](examples/ball_tracking_output.gif)
+**Accuracy so far:** 15 of 19 hand-marked touches and bounces found, with 1 false alarm. That is on three short clips that were also used for tuning, so expect less on new matches.
+
+## 🏐 How it works
+1. A small YOLO model looks for the ball in a window around its last position, or scans the whole picture when it is lost.
+2. The tracker picks the ball that fits the expected path and ignores ones that stay still.
+3. A free ball follows a smooth curve, so a sudden kink in its path is a touch or a bounce.
+4. A toss falling almost straight down, followed by a hit, is a serve and starts a new rally.
+
+The model started from `yolo11n-volleyball.pt` in [jadidimohammad/volleyball-tracking](https://github.com/jadidimohammad/volleyball-tracking), trained on the "Volleyvision" dataset (~17,000 images). It was then retrained on 643 labelled frames from this kind of footage. On 148 held-out frames, precision rose from 0.48 to 0.84 and recall from 0.58 to 0.73.
+
+The touch counter is tuned for a fixed camera behind the court, at 1080p and 30 FPS.
 
 ## 🚀 Getting Started
 #### Prerequisites
@@ -31,14 +42,28 @@ Ensure your trained model file (e.g., yolo11n-volleyball.pt) is in the correct p
 Run the main analysis script, specifying the path to your volleyball video.
 
 ```bash
-python src/ball_tracking.py
+python src/ball_tracking.py path/to/video.mp4
+```
+Options: `-o out.mp4` saves the annotated video, `--court` lets you click the 4 court corners (saved next to the video), `--no-show` runs without a window. The first run exports the model to OpenVINO, which makes it faster on a CPU.
+
+### Improving ball detection
+```bash
+python tools/pick_frames.py match.mp4 --count 800   # pick the most useful frames
+python tools/label.py frames                        # label them
+python tools/pack_colab.py                          # pack them for training
+```
+Then open `tools/train_colab.ipynb` in [Google Colab](https://colab.research.google.com) and follow the steps at the top.
+
+`python tools/label.py touches rally.mp4` marks the real touch times in a clip. `python tools/score_touches.py` then checks the touch counter against every marked clip in `tests`.
+
+### Checks
+```bash
+python tests/test_ball_tracking.py
+python tests/test_tools.py
+python tools/score_touches.py   # touch counter against the hand-marked clips
 ```
 
-## 🎯 Key Features (in the future)
-- Automated Reception Scoring: Analyzes video to provide a quantitative score for each reception.
-- Robust Ball Tracking: Leverages a fine-tuned YOLO model for consistent ball detection.
-- Trajectory & Motion Analysis: Calculates ball speed, direction, and path for in-depth assessment.
-- Real-Time/Post-Processing: Can analyze video in real-time (from a camera) or process recorded footage.
-
-## 🔮 Future Enhancements
-Potential future improvements could include player action recognition, team formation analysis, and generating detailed performance reports.
+## 🔮 Next
+- **Player detection:** tell a player's touch from a floor bounce, and see which team made it.
+- **Reception scoring:** rate each reception by how close it gets to the setter.
+- Player action recognition and match reports.
