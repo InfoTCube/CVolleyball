@@ -27,8 +27,14 @@ LOW_CONFIDENCE = 0.1  # enough for a detection right where the ball should be
 STILL_FRAMES = 3  # something seen this often in one spot is not a ball in flight
 HELD_FRAMES = 20  # a ball seen this often in one spot is being held, not played
 NEAR_BALL = 32  # px; ball size when the server is on the camera's side
-NEAR_SERVE_Y = 540  # px from the top; a near-side serve is hit above this
+SERVE_Y = 450  # px from the top; serves are hit above this, floor bounces are below
 RALLY_TIMEOUT = 90  # frames without a touch before a new serve is needed
+
+# Who touched it. Distances from the ball to a person, as a share of that person's height
+REACH_UP = 0.45  # ball above the head: raised arms and a jump
+REACH_SIDE = 0.25
+BLOCK_GAP = 15  # frames; a block follows the attack almost at once
+FLOOR_Y = 400  # px from the top; with nobody near, a contact below this is a floor bounce
 
 # Court floor in metres, in click order: near-left, near-right, far-right, far-left
 COURT = np.array([[0, 0], [9, 0], [9, 18], [0, 18]], dtype=np.float32)
@@ -152,12 +158,12 @@ def is_serve(before, after, size, y):
     """The toss falls almost straight down, then the hit sends the ball away.
 
     From the far side the ball leaves sideways. From the near side it flies away from the
-    camera, so it just stops falling; it is large then, and too high up for a floor bounce.
+    camera, so it just stops falling, and it is large then.
     """
     far = before[1] > 3 and abs(before[0]) < before[1] / 2 and abs(after[0]) > 6 and after[1] < before[1]
     near = (before[1] > 15 and abs(before[0]) < before[1] / 5 and after[1] < before[1] / 3
-            and size >= NEAR_BALL and y < NEAR_SERVE_Y)
-    return bool(far or near)
+            and size >= NEAR_BALL)
+    return bool(y < SERVE_Y and (far or near))
 
 
 def find_touches(points):
@@ -184,10 +190,51 @@ def find_touches(points):
     return sorted(touches)
 
 
+def nearest_player(people, x, y):
+    """The person box [x1, y1, x2, y2] within reach of the ball, or None."""
+    reachable = []
+    for box in people:
+        left, top, right, bottom = box
+        distance = np.hypot(max(left - x, 0, x - right), max(top - y, 0, y - bottom)) / max(bottom - top, 1)
+        if distance <= (REACH_UP if y < top else REACH_SIDE):
+            reachable.append((distance, box))
+    return min(reachable, key=lambda item: item[0])[1] if reachable else None
+
+
+def touch_type(before, after, y, player, previous, gap):
+    """Name a touch: reception, bump, set, attack, block, floor or unknown.
+
+    before/after: ball velocity in px/frame (y grows downwards). player: box of whoever touched
+    it, or None. previous: type of the last touch, `gap` frames ago.
+    """
+    rising = after[1] < -6
+    if player is None:
+        if y > FLOOR_Y:
+            return "floor"
+        if previous == "attack" and gap <= BLOCK_GAP:
+            return "block"
+        if previous != "serve" and not rising and abs(after[0]) > 30:
+            return "attack"  # nothing but a hit sends a high ball off like this
+        return "reception" if previous == "serve" else "unknown"
+    if previous == "serve":
+        return "reception"
+    low = (y - player[1]) / max(player[3] - player[1], 1) > 0.2  # below the shoulders
+    if low or (rising and np.hypot(*before) > 45):  # nobody sets a ball that comes in this fast
+        return "bump"
+    if previous == "attack" and gap <= BLOCK_GAP:  # any direction, also straight down
+        return "block"
+    if previous == "set":
+        return "attack"  # nobody sets twice in a row
+    if rising and previous in ("attack", "block"):
+        return "bump"  # defending an attack, even if it is played overhead
+    return "set" if rising else "attack"
+
+
 class BallTracker:
-    def __init__(self, ball_model_path="models/yolo11n-volleyball.pt"):
+    def __init__(self, ball_model_path="models/yolo11n-volleyball.pt", person_model_path="models/yolo11n.pt"):
         # Ball detection model
         self.ball_model = load_model(ball_model_path)
+        self.person_model = load_model(person_model_path)
         self.last_center = None  # last real detection, centre of the search window
         self.velocity = (0, 0)  # px/frame between the last real detections
         self.frame_size = None
@@ -200,6 +247,8 @@ class BallTracker:
         self.recent = deque(maxlen=60)  # ball positions seen in each of the last frames
         self.path = deque(maxlen=60)  # (frame, x, y, size) of real detections, for finding touches
         self.touches = []  # frame numbers (from 0) of touches and bounces, starting at a serve
+        self.contacts = []  # for each touch: (type, see touch_type; player's box or None)
+        self.frames = deque(maxlen=25)  # (frame number, image); touches are counted 13+ frames late
         self.serves = []  # the touches that started a rally
         
         # Ball tracking
@@ -595,6 +644,12 @@ class BallTracker:
                     point = trajectory[i]
                     cv2.circle(frame, point, 2, (255, 255, 255), -1)
         
+        if self.touches and self.frame_count - self.touches[-1] < 45:
+            kind, player = self.contacts[-1]
+            cv2.putText(frame, f"Last touch: {kind}", (20, 200), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 255), 2)
+            if player:
+                cv2.rectangle(frame, tuple(player[:2]), tuple(player[2:]), (0, 0, 255), 2)
+
         global_stats = [
             f"Frame: {self.frame_count}",
             f"Detections: {self.total_detections}",
@@ -641,12 +696,34 @@ class BallTracker:
                     continue
                 self.serves.append(frame)
             self.touches.append(frame)
+            _, x, y, _ = min(self.path, key=lambda point: abs(point[0] - frame))
+            self.contacts.append(self.classify_touch(frame, x, y, frame in self.serves))
+
+    def classify_touch(self, number, x, y, serve):
+        """Type of touch and who made it, from one zoomed-in look at the people around the ball."""
+        image = dict(self.frames).get(number)
+        velocities = contact(self.path, number)
+        if serve or image is None or velocities is None:
+            return ("serve" if serve else "unknown"), None
+        height, width = image.shape[:2]
+        w, h = min(800, width), min(480, height)
+        x0 = min(max(x - w // 2, 0), width - w)
+        y0 = min(max(y - h // 3, 0), height - h)  # more room below: the player is under the ball
+        crop = image[y0:y0 + h, x0:x0 + w]
+        if self.striped_frames >= 3:
+            crop = cv2.resize(crop[::2], (w, h))
+        people = self.person_model(crop, imgsz=MODEL_SIZE, classes=[0], conf=0.25, verbose=False)[0].boxes
+        people = [[int(a) + x0, int(b) + y0, int(c) + x0, int(d) + y0] for a, b, c, d in people.xyxy.tolist()]
+        player = nearest_player(people, x, y)
+        gap = number - self.touches[-2]  # a serve always comes first
+        return touch_type(*velocities, y, player, self.contacts[-1][0], gap), player
 
     def process_frame(self, frame):
         self.frame_count += 1
         
         detection_result = self.detect_ball_in_frame(frame)
         self.update_tracking(detection_result)
+        self.frames.append((self.frame_count - 1, frame))
         self.count_touches(detection_result)
         processed_frame = self.draw_tracking_info(frame.copy(), detection_result)
         
@@ -754,6 +831,8 @@ class BallTracker:
         print(f"Missed detections: {self.total_missed}")
         print(f"Out of frame: {self.total_out}")
         print(f"Touches and bounces: {len(self.touches)} at frames {self.touches}")
+        for number, (kind, _) in zip(self.touches, self.contacts):
+            print(f"  frame {number}: {kind}")
         print(f"Rallies: {len(self.serves)}, starting at frames {self.serves}")
         print(f"Detection rate: {self.total_detections/max(1, self.frame_count - self.total_out)*100:.1f}%")
         

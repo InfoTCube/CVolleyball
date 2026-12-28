@@ -3,24 +3,29 @@
 ## 📌 Overview
 Goal of this program is to automate the technical assessment of volleyball reception by analyzing video footage. Its core function is to objectively evaluate the quality and effectiveness of a player's reception based on computer vision analysis of ball trajectory, player positioning, and timing.
 
-![A rally with every touch counted](examples/touch_counting.gif)
+![A rally with every touch found and named](examples/touch_types.gif)
 
-*One rally, with the serve and all touches found automatically. The rings were added for this video; the live view shows the running count as text.*
+*One rally, with every touch found and named automatically. The coloured labels were added for this video; the live view shows the count and the last touch.*
 
 ## ✅ What works now
 - **Ball tracking in real time on a laptop CPU:** about 30 FPS on 1080p video (Ryzen 5 PRO 4650U, no GPU).
 - **Touch counting:** each rally starts at the serve, then every touch and bounce is counted.
+- **Touch types:** serve, reception, set, attack, bump, block and floor.
+- **Who touched it:** the player at the ball is found with one zoomed-in look per touch.
 - **Difficult footage:** handles the ball leaving the picture, spare balls held by ball kids, and interlaced video.
 
-**Accuracy so far:** 15 of 19 hand-marked touches and bounces found, with 1 false alarm. That is on three short clips that were also used for tuning, so expect less on new matches.
+**Accuracy so far:** 15 of 19 hand-marked touches and bounces found, with 1 false alarm. That is on three short clips that were also used for tuning, so expect less on new matches. Touch types have only been checked by eye, and blocks are often missed because they come so soon after the attack.
 
 ## 🏐 How it works
 1. A small YOLO model looks for the ball in a window around its last position, or scans the whole picture when it is lost.
 2. The tracker picks the ball that fits the expected path and ignores ones that stay still.
 3. A free ball follows a smooth curve, so a sudden kink in its path is a touch or a bounce.
 4. A toss falling almost straight down, followed by a hit, is a serve and starts a new rally.
+5. The type comes from the order of play, the ball's height against the player, and how it leaves: the first touch after a serve is the reception, a set goes up, an attack goes flat or down.
 
 The model started from `yolo11n-volleyball.pt` in [jadidimohammad/volleyball-tracking](https://github.com/jadidimohammad/volleyball-tracking), trained on the "Volleyvision" dataset (~17,000 images). It was then retrained on 643 labelled frames from this kind of footage. On 148 held-out frames, precision rose from 0.48 to 0.84 and recall from 0.58 to 0.73.
+
+Players are found with the standard `yolo11n.pt` from [Ultralytics](https://github.com/ultralytics/ultralytics).
 
 The touch counter is tuned for a fixed camera behind the court, at 1080p and 30 FPS.
 
@@ -64,6 +69,7 @@ python tools/score_touches.py   # touch counter against the hand-marked clips
 ```
 
 ## 🔮 Next
-- **Player detection:** tell a player's touch from a floor bounce, and see which team made it.
+- **Blocks:** separate them from the attack just before.
+- **Teams:** see which team made each touch.
 - **Reception scoring:** rate each reception by how close it gets to the setter.
-- Player action recognition and match reports.
+- Match reports.

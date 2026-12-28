@@ -6,7 +6,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "src"))
 import ball_tracking
-from ball_tracking import BallTracker, court_position, find_touches, stripes
+from ball_tracking import BallTracker, court_position, find_touches, nearest_player, stripes, touch_type
 
 ball_tracking.load_model = lambda path: None  # these checks don't need the model
 
@@ -108,6 +108,33 @@ def test_count_starts_at_serve():
     assert abs(tracker.touches[0] - 56) <= 2 and abs(tracker.touches[1] - 71) <= 2, tracker.touches
 
 
+def test_nearest_player():
+    player, other = [100, 200, 160, 400], [500, 200, 560, 400]
+    assert nearest_player([other, player], 130, 130) == player  # overhead, within a jump
+    assert nearest_player([other, player], 180, 300) == player
+    assert nearest_player([other, player], 260, 380) is None  # same distance to the side: too far
+    assert nearest_player([], 0, 0) is None
+
+
+def test_touch_type():
+    player = [500, 300, 580, 500]
+    falling, up, flat = (2, 20), (-10, -20), (60, 10)
+    assert touch_type(falling, up, 290, player, "serve", 30) == "reception"
+    assert touch_type(falling, up, 400, player, "set", 30) == "bump"
+    assert touch_type((50, 40), up, 310, player, "attack", 30) == "bump"
+    assert touch_type(falling, up, 290, player, "reception", 40) == "set"
+    assert touch_type(falling, flat, 290, player, "set", 40) == "attack"
+    assert touch_type((30, 5), (-20, 5), 290, player, "attack", 6) == "block"
+    assert touch_type((30, 5), (5, 40), 290, player, "attack", 8) == "block"  # straight down
+    assert touch_type((30, 5), (5, 40), 290, None, "attack", 8) == "block"
+    assert touch_type((5, 40), (5, -20), 700, None, "block", 10) == "floor"
+    assert touch_type(falling, up, 290, player, "set", 20) == "attack"
+    assert touch_type(falling, up, 290, player, "attack", 40) == "bump"
+    assert touch_type(falling, up, 700, None, "attack", 20) == "floor"
+    assert touch_type(falling, flat, 290, None, "set", 30) == "attack"
+    assert touch_type(falling, up, 290, None, "set", 30) == "unknown"
+
+
 def test_near_serve():
     # server on the camera's side: the ball drops straight down, then flies away from us
     def hit(size, top):
@@ -134,6 +161,8 @@ if __name__ == "__main__":
     test_stripes()
     test_find_touches()
     test_count_starts_at_serve()
+    test_nearest_player()
+    test_touch_type()
     test_near_serve()
     test_court_position()
     print("ok")
