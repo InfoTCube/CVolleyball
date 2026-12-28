@@ -6,7 +6,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "src"))
 import ball_tracking
-from ball_tracking import BallTracker, court_position, find_touches, nearest_player, stripes, touch_type
+from ball_tracking import BallTracker, court_position, find_touches, nearest_player, order_corners, side_of, stripes, teams_of, touch_type
 
 ball_tracking.load_model = lambda path: None  # these checks don't need the model
 
@@ -97,7 +97,7 @@ def test_count_starts_at_serve():
     tracker = BallTracker()
     x, y, path = 600, 300, []
     # server bounces the ball straight down and up, tosses it, serves, a player passes it
-    for frames, vx, vy in ((10, 0, 20), (10, 0, -20), (10, 0, 20), (15, 0, -20), (12, 0, 18), (15, 25, 2), (15, -10, -30)):
+    for frames, vx, vy in ((10, 0, 20), (10, 0, -20), (10, 0, 20), (15, 0, -20), (12, 0, 18), (20, 25, 2), (15, -10, -30)):
         for _ in range(frames):
             x, y = x + vx, y + vy
             path.append((x, y))
@@ -105,7 +105,7 @@ def test_count_starts_at_serve():
         tracker.frame_count += 1
         tracker.count_touches({'is_detected': point is not None, 'center': point, 'size': (20, 20)})
     assert len(tracker.touches) == 2 and len(tracker.serves) == 1, tracker.touches
-    assert abs(tracker.touches[0] - 56) <= 2 and abs(tracker.touches[1] - 71) <= 2, tracker.touches
+    assert abs(tracker.touches[0] - 56) <= 2 and abs(tracker.touches[1] - 76) <= 2, tracker.touches
 
 
 def test_nearest_player():
@@ -113,6 +113,8 @@ def test_nearest_player():
     assert nearest_player([other, player], 130, 130) == player  # overhead, within a jump
     assert nearest_player([other, player], 180, 300) == player
     assert nearest_player([other, player], 260, 380) is None  # same distance to the side: too far
+    assert nearest_player([other, player], 130, 230, unlikely=[player]) == player  # nobody else in reach
+    assert nearest_player([[90, 200, 150, 400], player], 130, 190, unlikely=[player]) == [90, 200, 150, 400]
     assert nearest_player([], 0, 0) is None
 
 
@@ -128,11 +130,39 @@ def test_touch_type():
     assert touch_type((30, 5), (5, 40), 290, player, "attack", 8) == "block"  # straight down
     assert touch_type((30, 5), (5, 40), 290, None, "attack", 8) == "block"
     assert touch_type((5, 40), (5, -20), 700, None, "block", 10) == "floor"
-    assert touch_type(falling, up, 290, player, "set", 20) == "attack"
+    assert touch_type(falling, up, 290, player, "set", 50) == "attack"
+    assert touch_type(falling, up, 290, player, "set", 15) == "block"  # hit up off the block at once
+    assert touch_type(falling, up, 290, player, "set", 50, out_of_turn=True) == "bump"
+    assert touch_type(falling, up, 400, player, "bump", 40, out_of_turn=True) == "set"
     assert touch_type(falling, up, 290, player, "attack", 40) == "bump"
     assert touch_type(falling, up, 700, None, "attack", 20) == "floor"
     assert touch_type(falling, flat, 290, None, "set", 30) == "attack"
     assert touch_type(falling, up, 290, None, "set", 30) == "unknown"
+
+
+def test_order_corners():
+    ordered = [[148, 997], [1743, 1001], [1243, 460], [540, 449]]
+    assert order_corners(ordered) == order_corners([ordered[i] for i in (1, 0, 3, 2)]) == ordered
+
+
+def test_side_of():
+    corners = [(148, 997), (1743, 1001), (1243, 460), (540, 449)]  # the net is at y = 621
+    seen = {"near": [np.array([200, 128, 128])] * 4 + [np.array([90, 128, 60])], "far": [np.array([40, 128, 128])] * 4}
+    libero, light, dark = np.array([90, 128, 60]), np.array([190, 128, 128]), np.array([50, 128, 128])
+    assert side_of(corners, [900, 500, 1000, 800], libero, seen) == "near"  # the feet decide
+    assert side_of(corners, [900, 350, 1000, 490], libero, seen) == "far"
+    assert side_of(corners, [900, 350, 1000, 590], light, seen) == "near"  # jumping at the net
+    assert side_of(corners, [900, 350, 1000, 590], dark, seen) == "far"
+    assert side_of(corners, [900, 350, 1000, 590], dark, {"near": [], "far": []}) is None
+
+
+def test_teams_of():
+    kinds = ["serve", "reception", "set", "attack", "block", "bump"]
+    assert teams_of(kinds, ["far", None, "far", "far", None, "far"]) == ["far", "near", "near", "near", "far", "far"]
+    kinds = ["serve", "reception", "bump", "attack", "floor"]  # one wrong player doesn't matter
+    assert teams_of(kinds, ["far", "near", "far", "near", None]) == ["far", "near", "near", "near", None]
+    assert teams_of(["set", "bump"], ["far", None]) == ["far", "near"]
+    assert teams_of([], []) == []
 
 
 def test_near_serve():
@@ -163,6 +193,9 @@ if __name__ == "__main__":
     test_count_starts_at_serve()
     test_nearest_player()
     test_touch_type()
+    test_order_corners()
+    test_side_of()
+    test_teams_of()
     test_near_serve()
     test_court_position()
     print("ok")

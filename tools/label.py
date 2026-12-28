@@ -1,17 +1,22 @@
-"""Label ball boxes, or mark the real touch times in a clip.
+"""Label ball boxes, or mark the real touches or the court in a clip.
 
 python tools/label.py frames            boxes for the frames from pick_frames.py
-python tools/label.py touches clip.mp4  touch times, saved to clip.touches.json
+python tools/label.py touches clip.mp4  touches, their types and sides, saved to clip.touches.json
+python tools/label.py court clip.mp4    the 4 court corners, saved to clip.court.json
 """
 import argparse
 import json
+import sys
 from pathlib import Path
 
 import cv2
 import numpy as np
 
+sys.path.insert(0, str(Path(__file__).parents[1] / "src"))
+
 DATA = Path(__file__).parents[1] / "data" / "ball"
 WINDOW = "Label"
+TYPES = ["serve", "reception", "bump", "set", "attack", "block", "floor", "other"]  # keys 1 to 8
 
 
 def text(image, line):
@@ -100,13 +105,21 @@ def label_frames():
                 return
 
 
+def load_touches(path):
+    """{frame: [type, side]}; None for what older files don't have."""
+    marks = json.loads(path.read_text())
+    if isinstance(marks, list):
+        marks = dict.fromkeys(marks)
+    return {int(frame): mark if isinstance(mark, list) else [mark, None] for frame, mark in marks.items()}
+
+
 def label_touches(video):
     cap = cv2.VideoCapture(str(video))
     total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     if not cap.isOpened() or total < 1:
         raise SystemExit(f"Cannot open {video}")
     output = video.with_suffix(".touches.json")
-    touches = set(json.loads(output.read_text())) if output.exists() else set()
+    touches = load_touches(output) if output.exists() else {}
     cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
     index, shown, frame = 0, -1, None
     while True:
@@ -118,17 +131,34 @@ def label_touches(video):
                 frame = new
             shown = index
         view = frame.copy()
-        text(view, f"frame {index}/{total - 1}  touches: {len(touches)}   D/A = next/back (hold to play)   "
-                   "E/Q = 10 frames   SPACE = touch on/off   Esc = quit")
+        text(view, f"{index}/{total - 1}  touches: {len(touches)}  D/A = next/back  E/Q = 10 frames  N = next touch  "
+                   "W/S = far/near side  "
+                   "SPACE = remove  Esc = quit")
+        for i, kind in enumerate(TYPES):
+            chosen = index in touches and touches[index][0] == kind
+            cv2.putText(view, f"{i + 1} {kind}", (30, 60 + 45 * i), cv2.FONT_HERSHEY_SIMPLEX, 1.1,
+                        (0, 0, 255) if chosen else (0, 255, 255), 3)
+        for i, (key_name, side) in enumerate((("W", "far"), ("S", "near"))):
+            chosen = index in touches and touches[index][1] == side
+            cv2.putText(view, f"{key_name} {side} side", (30, 450 + 45 * i), cv2.FONT_HERSHEY_SIMPLEX, 1.1,
+                        (0, 0, 255) if chosen else (0, 255, 255), 3)
         if index in touches:
             cv2.rectangle(view, (0, 0), (view.shape[1] - 1, view.shape[0] - 1), (0, 0, 255), 20)
         cv2.imshow(WINDOW, view)
         key = cv2.waitKey(0) & 0xFF
         step = {ord("d"): 1, ord("a"): -1, ord("e"): 10, ord("q"): -10}.get(key, 0)
         index = min(max(index + step, 0), total - 1)
-        if key == ord(" "):
-            touches ^= {index}
-            output.write_text(json.dumps(sorted(touches)))
+        if key == ord("n"):
+            index = min((frame for frame in touches if frame > index), default=index)
+        elif key == ord(" ") or 0 <= key - ord("1") < len(TYPES):
+            if key == ord(" "):
+                touches.pop(index, None)
+            else:
+                touches[index] = [TYPES[key - ord("1")], touches.get(index, [None, None])[1]]
+            output.write_text(json.dumps(dict(sorted(touches.items()))))
+        elif key in (ord("w"), ord("s")) and index in touches:
+            touches[index][1] = "far" if key == ord("w") else "near"
+            output.write_text(json.dumps(dict(sorted(touches.items()))))
         elif key == 27:
             print(f"{len(touches)} touches in {output}")
             return
@@ -136,13 +166,19 @@ def label_touches(video):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("mode", choices=["frames", "touches"])
+    parser.add_argument("mode", choices=["frames", "touches", "court"])
     parser.add_argument("video", nargs="?", type=Path)
     args = parser.parse_args()
     if args.mode == "frames":
         label_frames()
-    elif args.video:
+    elif not args.video:
+        parser.error(f"{args.mode} needs a video")
+    elif args.mode == "touches":
         label_touches(args.video)
     else:
-        parser.error("touches needs a video")
+        from ball_tracking import pick_court  # slow to load, and only needed here
+        ok, first = cv2.VideoCapture(str(args.video)).read()
+        if not ok:
+            parser.error(f"cannot open {args.video}")
+        pick_court(first, args.video)
     cv2.destroyAllWindows()

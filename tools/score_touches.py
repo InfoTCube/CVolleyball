@@ -1,36 +1,67 @@
 """Score the touch counter against clips marked with label.py: python tools/score_touches.py [clip.mp4 ...]"""
 import json
 import sys
+from functools import cache
 from pathlib import Path
 
 import cv2
 
 ROOT = Path(__file__).parents[1]
 sys.path.insert(0, str(ROOT / "src"))
-from ball_tracking import BallTracker, read_frames
+from ball_tracking import BallTracker, court_file, read_frames
+from label import load_touches
 
 TOLERANCE = 5  # frames
 
 
 def match(real, counted):
-    """Pair each real touch with at most one counted touch, closest first."""
-    pairs = {}
-    for distance, a, b in sorted((abs(a - b), a, b) for a in real for b in counted):
-        if distance <= TOLERANCE and a not in pairs and b not in pairs.values():
-            pairs[a] = b
-    return pairs
+    """Pair real and counted touches in order: as many as possible, then as close as possible."""
+    @cache
+    def best(i, j):
+        if i == len(real) or j == len(counted):
+            return 0, 0, ()
+        options = [best(i + 1, j), best(i, j + 1)]
+        distance = abs(real[i] - counted[j])
+        if distance <= TOLERANCE:
+            pairs, closeness, rest = best(i + 1, j + 1)
+            options.append((pairs + 1, closeness - distance, ((real[i], counted[j]), *rest)))
+        return max(options)
+
+    real, counted = sorted(real), sorted(counted)
+    return dict(best(0, 0)[2])
 
 
 if __name__ == "__main__":
-    clips = [Path(p) for p in sys.argv[1:]] or [p.with_suffix("").with_suffix(".mp4") for p in sorted((ROOT / "tests").glob("*.touches.json"))]
-    found = total = false = 0
+    clips = [Path(p) for p in sys.argv[1:]] or [p.with_suffix("").with_suffix(".mp4")
+        for folder in ("tests", "data/clips") for p in sorted((ROOT / folder).glob("*.touches.json"))]
+    found = total = false = right = typed = same_side = sided = 0
     for clip in clips:
-        real = json.loads(clip.with_suffix(".touches.json").read_text())
+        real = load_touches(clip.with_suffix(".touches.json"))
         tracker = BallTracker()
+        if court_file(clip).exists():
+            tracker.court_corners = json.loads(court_file(clip).read_text())
         for frame in read_frames(cv2.VideoCapture(str(clip))):
             tracker.process_frame(frame)
         pairs = match(real, tracker.touches)
         extra = sorted(set(tracker.touches) - set(pairs.values()))
         print(f"{clip.name}: found {len(pairs)} of {len(real)}, missed {sorted(set(real) - set(pairs))}, false {extra}")
+        kinds = dict(zip(tracker.touches, (kind for kind, _ in tracker.contacts)))
+        sides = dict(zip(tracker.touches, tracker.teams()))
+        for a, b in sorted(pairs.items()):
+            kind, side = real[a]
+            if kind:
+                typed += 1
+                right += kind == kinds[b]
+                if kind != kinds[b]:
+                    print(f"  frame {a}: {kind}, but called {kinds[b]}")
+            if side:
+                sided += 1
+                same_side += side == sides[b]
+                if side != sides[b]:
+                    print(f"  frame {a}: {side} side, but called {sides[b]}")
         found, total, false = found + len(pairs), total + len(real), false + len(extra)
     print(f"TOTAL: found {found} of {total}, {false} false alarms")
+    if typed:
+        print(f"TYPES: {right} of {typed} found touches named correctly")
+    if sided:
+        print(f"SIDES: {same_side} of {sided} found touches on the right side")

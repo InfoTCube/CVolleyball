@@ -28,12 +28,17 @@ STILL_FRAMES = 3  # something seen this often in one spot is not a ball in fligh
 HELD_FRAMES = 20  # a ball seen this often in one spot is being held, not played
 NEAR_BALL = 32  # px; ball size when the server is on the camera's side
 SERVE_Y = 450  # px from the top; serves are hit above this, floor bounces are below
+SERVE_FLIGHT = 16  # frames; no serve reaches the other side faster
 RALLY_TIMEOUT = 90  # frames without a touch before a new serve is needed
 
 # Who touched it. Distances from the ball to a person, as a share of that person's height
 REACH_UP = 0.45  # ball above the head: raised arms and a jump
 REACH_SIDE = 0.25
-BLOCK_GAP = 15  # frames; a block follows the attack almost at once
+NEAR_SERVER = 40  # px; the ball is 50+ for a server on the camera's side, up to 32 for a far one
+NET = 9  # metres from the near baseline
+JUMP = 5  # metres; someone jumping at the net looks this much further away than they are
+BLOCK_GAP = 10  # frames; a block follows the attack almost at once
+QUICK_ATTACK = 25  # frames from a set to a hit; too soon for a second set
 FLOOR_Y = 400  # px from the top; with nobody near, a contact below this is a floor bounce
 
 # Court floor in metres, in click order: near-left, near-right, far-right, far-left
@@ -94,6 +99,12 @@ def court_file(video_path):
     return Path(video_path).with_suffix(".court.json")
 
 
+def order_corners(points):
+    """Any 4 clicked corners as near-left, near-right, far-right, far-left."""
+    far, near = sorted(sorted(points, key=lambda p: p[1])[:2]), sorted(sorted(points, key=lambda p: p[1])[2:])
+    return [*near, *reversed(far)]
+
+
 def pick_court(frame, video_path):
     """Let the user click the 4 court corners and save them next to the video."""
     names = ["near-left", "near-right", "far-right", "far-left"]
@@ -117,7 +128,7 @@ def pick_court(frame, video_path):
             break
     cv2.destroyWindow(window)
     if len(points) == 4:
-        court_file(video_path).write_text(json.dumps(points))
+        court_file(video_path).write_text(json.dumps(order_corners(points)))
 
 
 def court_position(corners, pixel):
@@ -190,22 +201,80 @@ def find_touches(points):
     return sorted(touches)
 
 
-def nearest_player(people, x, y):
-    """The person box [x1, y1, x2, y2] within reach of the ball, or None."""
+def nearest_player(people, x, y, unlikely=()):
+    """The person box [x1, y1, x2, y2] within reach of the ball, or None.
+
+    unlikely: boxes from the team whose turn it isn't; often they just stand in front.
+    """
     reachable = []
     for box in people:
         left, top, right, bottom = box
         distance = np.hypot(max(left - x, 0, x - right), max(top - y, 0, y - bottom)) / max(bottom - top, 1)
         if distance <= (REACH_UP if y < top else REACH_SIDE):
-            reachable.append((distance, box))
+            reachable.append((distance + (0.2 if box in unlikely else 0), box))
     return min(reachable, key=lambda item: item[0])[1] if reachable else None
 
 
-def touch_type(before, after, y, player, previous, gap):
+def shirt_colour(image, box):
+    """Typical colour (LAB) of the middle of the chest or back."""
+    left, top, right, bottom = box
+    w, h = right - left, bottom - top
+    shirt = image[top + h // 5:top + h // 2, left + w // 4:right - w // 4]
+    return np.median(cv2.cvtColor(shirt, cv2.COLOR_BGR2LAB).reshape(-1, 3), axis=0)
+
+
+def side_of(corners, box, shirt, seen):
+    """"near" or "far" side of the net, or None if unsure.
+
+    The feet decide, so a libero's different shirt doesn't matter. A player who seems to stand
+    just behind the net may be a near one jumping, so there the shirt is compared with the ones
+    seen on each side. seen: {"near": shirt colours, "far": shirt colours}.
+    """
+    y = court_position(corners, ((box[0] + box[2]) / 2, box[3]))[1]
+    if y < NET:
+        return "near"
+    if y > NET + JUMP:
+        return "far"
+    if min(len(shirts) for shirts in seen.values()) < 3:
+        return None
+    # The median is a team shirt even with a libero or a referee among them
+    near, far = (np.linalg.norm(shirt - np.median(seen[side], axis=0)) for side in ("near", "far"))
+    if min(near, far) > 0.7 * max(near, far):
+        return None
+    return "near" if near < far else "far"
+
+
+# Chance that the next touch is by the same team, after each type of touch
+SAME_TEAM = {"serve": 0.02, "reception": 0.95, "set": 0.95, "attack": 0.05, "bump": 0.85}
+
+
+def teams_of(kinds, sides):
+    """Side of the team behind each touch: the most likely story for the whole rally.
+
+    The player seen at the ball can be the wrong one, so the order of play counts too.
+    """
+    best = {side: (1.0, []) for side in ("near", "far")}  # chance and teams so far, by last team
+    for i, (kind, seen) in enumerate(zip(kinds, sides)):
+        same = SAME_TEAM.get(kinds[i - 1], 0.5) if i and kind != "serve" else 0.5
+        if i and (kinds[i - 1], kind) == ("set", "bump"):
+            same = 0.1  # the attack between them was missed
+        sure = 0.98 if kind == "serve" else 0.8
+        step = {}
+        for side in best:
+            chance, before = max((best[last][0] * (same if last == side else 1 - same), best[last][1]) for last in best)
+            step[side] = chance * (0.5 if seen is None else sure if seen == side else 1 - sure), [*before, side]
+        total = sum(chance for chance, _ in step.values())
+        best = {side: (chance / total, teams) for side, (chance, teams) in step.items()}
+    teams = max(best.values())[1]
+    return [None if kind in ("floor", "unknown") else team for kind, team in zip(kinds, teams)]
+
+
+def touch_type(before, after, y, player, previous, gap, out_of_turn=False):
     """Name a touch: reception, bump, set, attack, block, floor or unknown.
 
     before/after: ball velocity in px/frame (y grows downwards). player: box of whoever touched
-    it, or None. previous: type of the last touch, `gap` frames ago.
+    it, or None. previous: type of the last touch, `gap` frames ago. out_of_turn: the
+    player is from the team that shouldn't touch it now, so probably not the one who did.
     """
     rising = after[1] < -6
     if player is None:
@@ -219,12 +288,16 @@ def touch_type(before, after, y, player, previous, gap):
     if previous == "serve":
         return "reception"
     low = (y - player[1]) / max(player[3] - player[1], 1) > 0.2  # below the shoulders
+    if out_of_turn and previous != "set":
+        low = False  # measured against the wrong player
     if low or (rising and np.hypot(*before) > 45):  # nobody sets a ball that comes in this fast
         return "bump"
-    if previous == "attack" and gap <= BLOCK_GAP:  # any direction, also straight down
+    if previous == "attack" and gap <= BLOCK_GAP and y < FLOOR_Y:  # any direction, also straight down
         return "block"
-    if previous == "set":
-        return "attack"  # nobody sets twice in a row
+    if previous == "set":  # nobody sets twice in a row, and a hit only goes up off the block
+        if rising and gap <= QUICK_ATTACK:
+            return "block"
+        return "bump" if rising and out_of_turn else "attack"  # bump: the attack itself was missed
     if rising and previous in ("attack", "block"):
         return "bump"  # defending an attack, even if it is played overhead
     return "set" if rising else "attack"
@@ -248,6 +321,9 @@ class BallTracker:
         self.path = deque(maxlen=60)  # (frame, x, y, size) of real detections, for finding touches
         self.touches = []  # frame numbers (from 0) of touches and bounces, starting at a serve
         self.contacts = []  # for each touch: (type, see touch_type; player's box or None)
+        # Shirt colours seen on each side of the net; short, so it follows a change of ends
+        self.shirts = {"near": deque(maxlen=100), "far": deque(maxlen=100)}
+        self.sides = []  # for each touch: side of the net the player was on, "near", "far" or None
         self.frames = deque(maxlen=25)  # (frame number, image); touches are counted 13+ frames late
         self.serves = []  # the touches that started a rally
         
@@ -646,7 +722,7 @@ class BallTracker:
         
         if self.touches and self.frame_count - self.touches[-1] < 45:
             kind, player = self.contacts[-1]
-            cv2.putText(frame, f"Last touch: {kind}", (20, 200), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 255), 2)
+            cv2.putText(frame, f"Last touch: {kind} {self.teams()[-1] or ''}", (20, 200), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 255), 2)
             if player:
                 cv2.rectangle(frame, tuple(player[:2]), tuple(player[2:]), (0, 0, 255), 2)
 
@@ -695,9 +771,21 @@ class BallTracker:
                 if not serve:
                     continue
                 self.serves.append(frame)
+            elif last in self.serves and frame - last < SERVE_FLIGHT:
+                continue
             self.touches.append(frame)
             _, x, y, _ = min(self.path, key=lambda point: abs(point[0] - frame))
-            self.contacts.append(self.classify_touch(frame, x, y, frame in self.serves))
+            self.sides.append(None)
+            if frame in self.serves:
+                sizes = [size for number, _, _, size in self.path if frame - TOUCH_WINDOW <= number <= frame]
+                self.sides[-1] = "near" if np.median(sizes) > NEAR_SERVER else "far"
+            contact_made = self.classify_touch(frame, x, y, frame in self.serves)
+            if contact_made[0] == "block" and self.contacts[-1][0] == "set":
+                # The hit and the block are too close together to be seen apart
+                self.touches.insert(-1, frame - 1)
+                self.contacts.append(("attack", None))
+                self.sides.insert(-1, None)
+            self.contacts.append(contact_made)
 
     def classify_touch(self, number, x, y, serve):
         """Type of touch and who made it, from one zoomed-in look at the people around the ball."""
@@ -714,9 +802,29 @@ class BallTracker:
             crop = cv2.resize(crop[::2], (w, h))
         people = self.person_model(crop, imgsz=MODEL_SIZE, classes=[0], conf=0.25, verbose=False)[0].boxes
         people = [[int(a) + x0, int(b) + y0, int(c) + x0, int(d) + y0] for a, b, c, d in people.xyxy.tolist()]
-        player = nearest_player(people, x, y)
+        if self.court_corners:
+            for box in people:
+                # Feet cut off by the crop are lower than they seem, which only matters on the far side
+                foot_x, foot_y = court_position(self.court_corners, ((box[0] + box[2]) / 2, box[3]))
+                on_court = -1 < foot_x < 10 and foot_y < 20  # not a referee or someone on the bench
+                if on_court and not (foot_y > NET and box[3] >= y0 + h - 5):
+                    side = side_of(self.court_corners, box, None, {"near": [], "far": []})
+                    if side:
+                        self.shirts[side].append(shirt_colour(image, box))
+        sides = [side_of(self.court_corners, box, shirt_colour(image, box), self.shirts) if self.court_corners else None
+                 for box in people]
+        last, last_team = self.contacts[-1][0], self.teams()[-1]
+        same = SAME_TEAM.get(last, 0.5)
+        unlikely = [box for box, side in zip(people, sides)
+                    if side and last_team and same != 0.5 and (side == last_team) != (same > 0.5)]
+        player = nearest_player(people, x, y, unlikely)
+        if player:
+            self.sides[-1] = sides[people.index(player)]
         gap = number - self.touches[-2]  # a serve always comes first
-        return touch_type(*velocities, y, player, self.contacts[-1][0], gap), player
+        return touch_type(*velocities, y, player, last, gap, player in unlikely), player
+
+    def teams(self):
+        return teams_of([kind for kind, _ in self.contacts], self.sides)
 
     def process_frame(self, frame):
         self.frame_count += 1
@@ -831,8 +939,8 @@ class BallTracker:
         print(f"Missed detections: {self.total_missed}")
         print(f"Out of frame: {self.total_out}")
         print(f"Touches and bounces: {len(self.touches)} at frames {self.touches}")
-        for number, (kind, _) in zip(self.touches, self.contacts):
-            print(f"  frame {number}: {kind}")
+        for number, (kind, _), team in zip(self.touches, self.contacts, self.teams()):
+            print(f"  frame {number}: {kind}" + (f" ({team} team)" if team else ""))
         print(f"Rallies: {len(self.serves)}, starting at frames {self.serves}")
         print(f"Detection rate: {self.total_detections/max(1, self.frame_count - self.total_out)*100:.1f}%")
         

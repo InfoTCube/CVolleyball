@@ -7,6 +7,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
 import label
 from pick_frames import MIN_GAP, choose, classify
+from score_touches import match
 
 
 def test_pick():
@@ -36,7 +37,24 @@ def test_save():
             assert text.read_text() == expected
 
 
+def test_load_touches():
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder) / "a.touches.json"
+        path.write_text("[5, 9]")
+        assert label.load_touches(path) == {5: [None, None], 9: [None, None]}
+        path.write_text('{"5": "serve", "9": ["set", "near"]}')
+        assert label.load_touches(path) == {5: ["serve", None], 9: ["set", "near"]}
+
+
+def test_match():
+    assert match([213, 214], [214, 215]) == {213: 214, 214: 215}  # in order, not crossed
+    assert match([10, 50], [12, 30, 49]) == {10: 12, 50: 49}
+    assert match([10], [16]) == {}
+
+
 if __name__ == "__main__":
     test_pick()
     test_save()
+    test_load_touches()
+    test_match()
     print("ok")
