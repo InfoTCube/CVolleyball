@@ -3,9 +3,9 @@
 ## 📌 Overview
 Goal of this program is to automate the technical assessment of volleyball reception by analyzing video footage. Its core function is to objectively evaluate the quality and effectiveness of a player's reception based on computer vision analysis of ball trajectory, player positioning, and timing.
 
-![A rally with every touch found and named](examples/touch_types.gif)
+![A rally with each touch named and given to a team](examples/touch_teams.gif)
 
-*One rally, with every touch found and named automatically. The coloured labels were added for this video; the live view shows the count and the last touch.*
+*One rally, with the type and team (near or far side) of each touch found automatically. A light touch between the serve and the reception is missed. The coloured labels were added for this video; the live view shows the count and the last touch.*
 
 ## ✅ What works now
 - **Ball tracking in real time on a laptop CPU:** about 30 FPS on 1080p video (Ryzen 5 PRO 4650U, no GPU).
