@@ -15,7 +15,10 @@ SIDES = ["near", "far"]
 NO_TEAM = ("floor", "other")
 # Chance that the next touch is by the same team, after each type of touch
 SAME_TEAM = {"serve": 0.03, "reception": 0.96, "set": 0.96, "attack": 0.04, "bump": 0.85}
-NEAR_SERVER = 40  # px; the ball is 50+ for a server on the camera's side, up to 32 for a far one
+# Ball sizes in px halfway between the near and the far side
+# ponytail: fits 1080p from behind the court; scale by the court corners for other set-ups
+NEAR_SERVER = 36  # 40 to 57 for a near server, 15 to 32 for a far one
+NEAR_PASS = 28  # receptions and bumps; near and far overlap, so it only counts a little
 RALLY_BREAK = 110  # frames without a touch after which anything before says little
 FORGET = 400  # frames
 START, START_AT_SERVE = -3, -1.5  # a story should start at a serve
@@ -51,8 +54,10 @@ class Rally:
         toward_near = np.array([1, -1])
         for i, kind in enumerate(KINDS):
             if kind == "serve":
-                score[i] += 1.5 * np.clip((touch["size"] - NEAR_SERVER) / 8, -2, 2) * toward_near
-            elif kind not in NO_TEAM and touch["reach"]:
+                score[i] += 1.5 * np.clip((touch["size"] - NEAR_SERVER) / 4, -2, 2) * toward_near
+            if kind in ("reception", "bump"):
+                score[i] += np.clip((touch["size"] - NEAR_PASS) / 6, -1, 1) * toward_near
+            if kind not in ("serve", *NO_TEAM) and touch["reach"]:
                 nearest = touch["reach"][0][0]
                 score[i] += np.max([1.2 * side * toward_near - 3 * (distance - nearest)
                                     for distance, side, _ in touch["reach"]], axis=0)

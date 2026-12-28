@@ -13,13 +13,14 @@ from score_touches import match
 def test_pick():
     conf = [None] * 60
     conf[10:20] = [0.9] * 10
+    conf[12] = conf[18] = None
     conf[15] = 0.35
     conf[50] = 0.8
     out = [False] * 60
-    out[21] = True
+    out[18] = True
     groups = classify(conf, out)
-    assert 15 in groups["unsure"] and 50 in groups["suspicious"] and 22 in groups["missed"]
-    assert 21 in groups["random"] and 35 in groups["random"]  # out of frame / nothing nearby
+    assert 15 in groups["unsure"] and 50 in groups["suspicious"] and 12 in groups["missed"]
+    assert 18 in groups["random"] and 22 in groups["random"]  # out of frame / not seen again
     picked = sorted(choose(groups, 8, random.Random(0)))
     assert 0 < len(picked) <= 8
     assert all(b - a >= MIN_GAP for a, b in zip(picked, picked[1:]))

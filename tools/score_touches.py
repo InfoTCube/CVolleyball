@@ -46,6 +46,7 @@ if __name__ == "__main__":
             tracker.court_corners = json.loads(court_file(clip).read_text())
         for frame in read_frames(cv2.VideoCapture(str(clip))):
             tracker.process_frame(frame)
+        tracker.finish()
         pairs = match(real, tracker.touches)
         extra = sorted(set(tracker.touches) - set(pairs.values()))
         print(f"{clip.name}: found {len(pairs)} of {len(real)}, missed {sorted(set(real) - set(pairs))}, false {extra}")

@@ -6,7 +6,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "src"))
 import ball_tracking
-from ball_tracking import BallTracker, contact, court_position, is_serve, kink_and_turn, order_corners, side_of, stripes, strongest
+from ball_tracking import BallTracker, ball_height, contact, court_position, is_serve, kink_and_turn, order_corners, side_of, stripes, strongest
 from rally import KINDS, Rally
 
 ball_tracking.load_model = lambda path: None  # these checks don't need the model
@@ -106,16 +106,18 @@ def test_count_touches():
         for _ in range(frames):
             x, y = x + vx, y + vy
             path.append((x, y))
-    for point in path + [None] * 20:
+    for point in path:
         tracker.frame_count += 1
-        tracker.count_touches({'is_detected': point is not None, 'center': point, 'size': (20, 20)})
+        tracker.count_touches({'is_detected': True, 'center': point, 'size': (20, 20)})
+    tracker.finish()  # the pass is close to the end
+    assert tracker.frame_count == len(path)
     frames = [touch["frame"] for touch in tracker.rally.touches]
     assert any(abs(f - 14) <= 2 for f in frames) and any(abs(f - 34) <= 2 for f in frames), frames
     assert len(tracker.touches) == len(tracker.contacts) == len(tracker.teams)
 
 
 def rally_of(*touches):
-    """A Rally that knows the order of play; each touch: (frame, kinds it looks like, side seen)."""
+    """A Rally that knows the order of play; each touch: (frame, kinds it looks like, side seen, ball size)."""
     count = len(KINDS)
     order = np.full((count, count), -4.0)
     for a, b in (("serve", "reception"), ("reception", "set"), ("set", "attack"), ("attack", "bump"), ("attack", "block")):
@@ -123,9 +125,9 @@ def rally_of(*touches):
     rally = Rally({"mean": np.zeros(count), "spread": np.ones(count), "weights": np.vstack([np.eye(count), np.zeros(count)]),
                    "usual": np.zeros(count), "order": order, "gap_mean": np.full((count, count), 3.4),
                    "gap_spread": np.full((count, count), 0.8)})
-    for frame, looks_like, side in touches:
+    for frame, looks_like, side, *size in touches:
         features = [3.0 * (kind in looks_like) for kind in KINDS]
-        rally.add({"frame": frame, "size": 25, "features": features, "reach": [(0, side, None)] if side else []})
+        rally.add({"frame": frame, "size": size[0] if size else 25, "features": features, "reach": [(0, side, None)] if side else []})
     return [(touch["frame"], kind, team) for touch, kind, team in rally.story()]
 
 
@@ -138,6 +140,8 @@ def test_rally():
     # a false touch in between is left out, and one wrong player doesn't matter
     assert rally_of(serve, (24, ["none"], 1), reception, (80, ["set"], -1), (110, ["attack"], 1))[1:] == [
         (35, "reception", "near"), (80, "set", "near"), (110, "attack", "near")]
+    # a large ball at the serve and a small one at the reception: served from the near side
+    assert rally_of((10, ["serve"], 0, 40), (35, ["reception"], 0, 18))[1:] == [(35, "reception", "far")]
     # later touches settle an unclear one
     assert rally_of(serve, (35, ["set", "reception"], 1), (80, ["set"], 1))[1][1] == "reception"
 
@@ -145,6 +149,16 @@ def test_rally():
 def test_order_corners():
     ordered = [[148, 997], [1743, 1001], [1243, 460], [540, 449]]
     assert order_corners(ordered) == order_corners([ordered[i] for i in (1, 0, 3, 2)]) == ordered
+
+
+def test_ball_height():
+    corners = [(148, 997), (1743, 1001), (1243, 460), (540, 449)]
+    metre = (1743 - 148) / 9  # px at the near line
+    lying = ball_height(corners, 945, 999, 0.21 * metre)
+    assert abs(lying[0]) < 0.05 and lying[1] > 0.4  # on the floor, and nearer than the net
+    # the same ball higher up looks as large, but the floor behind it is further away
+    assert ball_height(corners, 945, 600, 0.21 * metre)[0] > 0.4
+    assert ball_height(corners, 945, -500, 30)[0] <= 2  # above the horizon
 
 
 def test_side_of():
@@ -183,6 +197,7 @@ if __name__ == "__main__":
     test_count_touches()
     test_rally()
     test_order_corners()
+    test_ball_height()
     test_side_of()
     test_is_serve()
     test_court_position()

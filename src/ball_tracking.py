@@ -40,6 +40,7 @@ SHIRTS_NEEDED = 6  # seen on each side before comparing
 
 # Court floor in metres, in click order: near-left, near-right, far-right, far-left
 COURT = np.array([[0, 0], [9, 0], [9, 18], [0, 18]], dtype=np.float32)
+BALL_WIDTH = 0.21  # metres
 
 
 def load_model(path):
@@ -134,6 +135,22 @@ def court_position(corners, pixel):
     return tuple(cv2.perspectiveTransform(np.float32([[pixel]]), matrix)[0, 0].tolist())
 
 
+def ball_height(corners, x, y, size):
+    """Log of the ball's size against (a ball lying at that spot on the floor, a ball at the net).
+
+    About 0.2 for the first means it is on the floor; the higher the ball, the more it is.
+    """
+    def size_at(depth):
+        matrix = cv2.getPerspectiveTransform(COURT, np.float32(corners))
+        left, right = cv2.perspectiveTransform(np.float32([[[4, depth], [5, depth]]]), matrix)[0]
+        return np.hypot(*(right - left)) * BALL_WIDTH
+
+    depth = court_position(corners, (x, y))[1]
+    size = max(size, 5)
+    return (float(np.clip(np.log(size / size_at(depth if -8 < depth < 40 else 40)), -1, 2)),
+            float(np.log(size / size_at(NET))))
+
+
 def contact(points, frame):
     """Ball velocity just before and after a frame, in px/frame, or None if too little is known.
 
@@ -216,21 +233,24 @@ def side_of(corners, box, shirt, seen):
     return float(np.clip(2 * (far - near) / max(far + near, 1), -1, 1))
 
 
-def touch_features(before, after, y, size, player, inside):
+def touch_features(before, after, y, size, player, inside, height_signs=(0.8, 0.2)):
     """What rally.py judges a possible touch by. After changing this, run tools/train_rally.py.
 
     player: (distance, ball height from head 0 to feet 1) of the nearest person, or None.
     inside: whether the ball is over the court or just around it, if it is on the floor.
+    height_signs: from ball_height; the default is a usual touch, for when the court is not known.
     """
     kink, turn = kink_and_turn(before, after)
     distance, height = player or (2, 0)
     level = (y - 400) / 200
+    floor, net = height_signs
     return [float(value) for value in (
         np.log(kink), turn / 90, abs(before[0]) / 20, before[1] / 20, abs(after[0]) / 20, after[1] / 20,
         np.log1p(np.linalg.norm(before)) / 2, np.log1p(np.linalg.norm(after)) / 2, level, level ** 2, size / 30,
         is_serve(before, after, size, y), min(distance, 1.5), distance > 0.4, np.clip(height, -1, 1.5),
         height > 0.2 and distance < 0.3, inside, after[1] < -6,
-        inside and before[1] > 8 and after[1] < -4 and distance > 0.25, abs(before[0]) < before[1] / 2)]
+        inside and before[1] > 8 and after[1] < -4 and distance > 0.25, abs(before[0]) < before[1] / 2,
+        floor, np.exp(-(floor / 0.25) ** 2), net, abs(net))]
 
 
 class BallTracker:
@@ -718,18 +738,27 @@ class BallTracker:
             player = min(reach, key=lambda person: 3 * person[0] - 1.2 * person[1] * toward, default=None)
             self.contacts.append((kind, player[2] if player else None))
 
+    def finish(self):
+        """Judge the last touches; call when the video ends."""
+        frames = self.frame_count
+        for _ in range(TOUCH_WINDOW + TOUCH_CONTEXT):
+            self.frame_count += 1
+            self.count_touches({'is_detected': False})
+        self.frame_count = frames
+
     def measure_touch(self, frame, before, after):
         """Everything rally.py needs, with one zoomed-in look at the people around the ball."""
         _, x, y, _ = min(self.path, key=lambda point: abs(point[0] - frame))
         size = float(np.median([size for number, _, _, size in self.path if frame - TOUCH_WINDOW <= number <= frame]))
         people = self.people_around(frame, x, y)
         nearest = people[0] if people else None
-        inside = True
+        inside, height_signs = True, ()
         if self.court_corners:
+            height_signs = [ball_height(self.court_corners, x, y, size)]
             floor_x, floor_y = court_position(self.court_corners, (x, y))
             inside = -3 < floor_x < 12 and -4 < floor_y < 22
         player = (nearest[0], (y - nearest[2][1]) / max(nearest[2][3] - nearest[2][1], 1)) if nearest else None
-        return {"frame": frame, "size": size, "features": touch_features(before, after, y, size, player, inside),
+        return {"frame": frame, "size": size, "features": touch_features(before, after, y, size, player, inside, *height_signs),
                 "reach": [person for person in people if person[0] < REACH]}
 
     def people_around(self, number, x, y):
@@ -821,6 +850,7 @@ class BallTracker:
             if not paused:
                 frame = next(frames, None)
                 if frame is None:
+                    self.finish()
                     break
 
                 processed_frame = self.process_frame(frame)
