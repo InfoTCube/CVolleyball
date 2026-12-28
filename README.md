@@ -3,6 +3,10 @@
 ## 📌 Overview
 Goal of this program is to automate the technical assessment of volleyball reception by analyzing video footage. Its core function is to objectively evaluate the quality and effectiveness of a player's reception based on computer vision analysis of ball trajectory, player positioning, and timing.
 
+![Five receptions graded from perfect to poor](examples/receptions.gif)
+
+*Receptions graded by how close the pass gets to the setter's spot, using the zones from the [German league's scouting codebook](https://rtk.volleyball.sport-iat.de/fileadmin/user_upload/DVV-Volleyball/26-05-18_Codebook_2027.pdf). A preview: the touches were marked by hand, and grading isn't part of the program yet.*
+
 ![A rally with each touch named and given to a team](examples/touch_teams.gif)
 
 *One rally, with the type and team (near or far side) of each touch found automatically. A light touch between the serve and the reception is missed. The coloured labels were added for this video; the live view shows the count and the last touch.*
@@ -81,5 +85,5 @@ Most important first. Frame numbers are from the hand-marked clips.
 9. **More marked rallies:** 16 clips are few to learn from, especially blocks.
 
 ## 🔮 Next
-- **Reception scoring:** rate each reception by how close it gets to the setter.
+- **Reception scoring:** build the grading from the first video into the program.
 - Match reports.
