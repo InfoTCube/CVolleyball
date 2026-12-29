@@ -13,6 +13,7 @@ import numpy as np
 from ultralytics import YOLO
 
 from rally import Rally
+from reception import grade, summary
 
 MODEL_SIZE = (384, 640)  # height, width; 16:9-ish so no compute is wasted on padding
 
@@ -268,7 +269,7 @@ class BallTracker:
         self.checked_frame = None
         self.frames_seen = 0
         self.recent = deque(maxlen=60)  # ball positions seen in each of the last frames
-        self.path = deque(maxlen=60)  # (frame, x, y, size) of real detections, for finding touches
+        self.path = deque(maxlen=300)  # (frame, x, y, size) of real detections, for finding touches and grading passes
         self.kinks = deque(maxlen=2 * TOUCH_CONTEXT + 1)  # (frame, kink, (velocity before, after))
         self.rally = Rally()
         # The story so far; earlier touches can still change when later ones are seen
@@ -276,6 +277,9 @@ class BallTracker:
         self.contacts = []  # for each touch: (type, player's box or None)
         self.teams = []  # for each touch: "near", "far" or None
         self.serves = []  # the touches that started a rally
+        self.receptions = {}  # frame: (team, its grade as a future of (grade or None, metres or None))
+        self.grading = ThreadPoolExecutor(1)  # takes up to a second or two, so off the main loop
+        self.graded = {}  # what has been graded already
         # Shirt colours seen on each side of the net; short, so it follows a change of ends
         self.shirts = {"near": deque(maxlen=100), "far": deque(maxlen=100)}
         self.frames = deque(maxlen=25)  # (frame number, image); touches are judged 19 frames late
@@ -679,6 +683,13 @@ class BallTracker:
             if player:
                 cv2.rectangle(frame, tuple(player[:2]), tuple(player[2:]), (0, 0, 255), 2)
 
+        if self.receptions:
+            frame_number, (team, result) = max(self.receptions.items())
+            if self.frame_count - frame_number < 150 and result.done():
+                mark, metres = result.result()
+                cv2.putText(frame, f"Reception {team}: {mark or 'unsure'}" + (f" {metres:.1f} m" if metres is not None else ""),
+                            (20, 240), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 255), 2)
+
         global_stats = [
             f"Frame: {self.frame_count}",
             f"Detections: {self.total_detections}",
@@ -712,7 +723,7 @@ class BallTracker:
         now = self.frame_count - 1
         if detection_result['is_detected']:
             self.path.append((now, *detection_result['center'], max(detection_result['size'])))
-        while self.path and self.path[0][0] < now - 40:
+        while self.path and self.path[0][0] < now - 300:
             self.path.popleft()
         velocities = contact(self.path, now - TOUCH_WINDOW)
         kink, turn = kink_and_turn(*velocities) if velocities else (0, 0)
@@ -737,6 +748,27 @@ class BallTracker:
             reach = touch["reach"] if team else []
             player = min(reach, key=lambda person: 3 * person[0] - 1.2 * person[1] * toward, default=None)
             self.contacts.append((kind, player[2] if player else None))
+        self.grade_receptions([(touch["frame"], kind, team) for touch, kind, team in story],
+                              [player for _, player in self.contacts])
+
+    def grade_receptions(self, story, players):
+        """Grade each reception by where the next touch is; again if the story has changed."""
+        self.receptions = {}
+        if not self.court_corners:
+            return
+        for (frame, kind, team), following, player in zip(story, story[1:], players):
+            if kind != "reception" or not team or following[1] == "serve":
+                continue
+            receiver = None
+            if player and team == "near":  # on the far side the net and other players hide the feet
+                x, y = court_position(self.court_corners, ((player[0] + player[2]) / 2, player[3]))
+                if y < NET:
+                    receiver = float(x), float(y) + 0.5  # the ball is met in front of the body
+            key = frame, team, following, receiver
+            if key not in self.graded:
+                self.graded[key] = self.grading.submit(
+                    grade, self.court_corners, self.frame_size, list(self.path), frame, following, team, receiver)
+            self.receptions[frame] = team, self.graded[key]
 
     def finish(self):
         """Judge the last touches; call when the video ends."""
@@ -908,6 +940,8 @@ class BallTracker:
         for number, (kind, _), team in zip(self.touches, self.contacts, self.teams):
             print(f"  frame {number}: {kind}" + (f" ({team} team)" if team else ""))
         print(f"Rallies: {len(self.serves)}, starting at frames {self.serves}")
+        for side in ("near", "far"):
+            print(f"Receptions, {side} side: {summary([r.result()[0] for team, r in self.receptions.values() if team == side])}")
         print(f"Detection rate: {self.total_detections/max(1, self.frame_count - self.total_out)*100:.1f}%")
         
         if self.ball_history['velocities']:

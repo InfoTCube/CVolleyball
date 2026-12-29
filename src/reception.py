@@ -1,0 +1,145 @@
+"""Grades receptions by how close the pass gets to the setter's spot.
+
+One camera can't see depth, but between the reception and the next touch the ball flies freely.
+The court corners give the camera's position, and with gravity and air resistance only one
+flight in metres fits the path in the picture.
+
+The zones are those of the German league's scouting codebook 2026/27 (page 4), which are 1, 2.75
+and 4.5 m around a spot at the net, 3 m from the right sideline.
+"""
+import cv2
+import numpy as np
+
+COURT = np.array([[0, 0], [9, 0], [9, 18], [0, 18]], dtype=np.float32)  # near-left, near-right, far-right, far-left
+ZONES = (("#", 1), ("+", 2.75), ("!", 4.5), ("-", np.inf))  # perfect, positive, neutral, poor
+POSITIVE = ("#", "+")
+# Usual height of a set and its spread, in metres
+# ponytail: matched by eye to 5 setters on the far side; finding their feet before the jump would replace the guess
+NEAR_SET, FAR_SET = (2.5, 0.25), (2.8, 0.15)
+FPS = 30  # ponytail: like every limit in ball_tracking.py; pass the real rate to support others
+DRAG = 0.01  # 1/m, slows the ball by this times its speed squared; fits passes from receivers with visible feet best
+STRAY = 9  # px; detections further than this from the flight are not the ball
+FITTING, FEWEST = 0.6, 12  # share and number of detections that must fit, or the grade is unsure
+
+
+def camera_matrix(corners, width, height):
+    """3x4 matrix from court metres (x, y, height) to pixels, or None if the corners make no sense.
+
+    Assumes square pixels and a lens centred on the picture.
+    """
+    middle = np.array([width, height]) / 2
+    a, b, t = cv2.getPerspectiveTransform(COURT, np.float32(np.float32(corners) - middle)).T
+    focal = (a[:2] @ a[:2] - b[:2] @ b[:2]) / (b[2] ** 2 - a[2] ** 2 + 1e-18)
+    if not focal > 0:
+        return None
+    lens = np.diag([focal ** 0.5, focal ** 0.5, 1])
+    a, b, t = (np.linalg.solve(lens, v) for v in (a, b, t))
+    up = np.cross(a, b) / np.linalg.norm(a)
+    matrix = np.array([[1, 0, middle[0]], [0, 1, middle[1]], [0, 0, 1]]) @ lens @ np.c_[a, b, up, t]
+    if to_pixels(matrix, np.array([4.5, 9, 2]))[1] > to_pixels(matrix, np.array([4.5, 9, 0]))[1]:
+        matrix[:, 2] *= -1
+    return matrix
+
+
+def to_pixels(matrix, points):
+    p = points @ matrix[:, :3].T + matrix[:, 3]
+    return p[..., :2] / p[..., 2:]
+
+
+def fly(starts, frames):
+    """Positions 0 to `frames` frames after each start (x, y, height and their speeds): [start, frame, xyz]."""
+    place, speed, step = starts[:, :3].copy(), starts[:, 3:].copy(), 1 / FPS / 2
+    path = [place.copy()]
+    for i in range(2 * frames):
+        pull = -DRAG * np.minimum(np.linalg.norm(speed, axis=1, keepdims=True), 60) * speed - [0, 0, 9.81]
+        place += step * speed + step ** 2 / 2 * pull
+        speed += step * pull
+        if i % 2:
+            path.append(place.copy())
+    return np.stack(path, 1)
+
+
+def fit_flight(matrix, points, frames, near, set_height, receiver=None, over=False):
+    """Flight that fits the ball's path [(frames since the reception, x, y)] best: (path in metres, errors in px)."""
+    when, seen = points[:, 0].astype(int), points[:, 1:3]
+    usual, spread = set_height or (1.8, 0.8)
+    if over:
+        net, net_spread = 0, 0.5
+    elif set_height and not near:  # hard to tell from a low camera, so lean on where setters usually are
+        net, net_spread = 1, 1
+    else:
+        net, net_spread = 1.5, 2.5
+
+    def misses(starts, stray):
+        path = fly(starts, frames)
+        error = ((to_pixels(matrix, path[:, when]) - seen) ** 2).sum(-1)
+        from_net = (9 - path[..., 1]) if near else (path[..., 1] - 9)
+        # Loosely, what any pass looks like. It matters when the ball was hardly seen
+        where = [(from_net[:, 0] - 6) / 2.5] if receiver is None else list((path[:, 0, :2] - receiver).T / 0.5)
+        likely = np.stack([(path[:, 0, 2] - 0.7) / (0.5 if near else 0.3), *where,
+                           (from_net[:, -1] - net) / net_spread, (path[:, -1, 2] - usual) / spread,
+                           (path[:, -1, 2] - 1.8) / 0.8], 1)
+        return np.c_[np.sqrt(np.log1p(error / stray ** 2)) * stray / 5 * 30 / len(when), likely]
+
+    start = np.array([4.5, 4 if near else 14, 1, 0, 1 if near else -1, 8.0])
+    for stray in (200, 40, 12, 5):  # px; first roughly, then ever stricter about stray detections
+        damping, nudge = 1e-2, 1e-4
+        for _ in range(25):  # Levenberg-Marquardt
+            now = misses(np.vstack([start, start + nudge * np.eye(6)]), stray)
+            slope = (now[1:] - now[0]) / nudge
+            square = slope @ slope.T
+            better = start - np.linalg.solve(square + damping * np.diag(np.diag(square) + 1e-9), slope @ now[0])
+            gain = (now[0] ** 2).sum() - (misses(better[None], stray)[0] ** 2).sum()
+            if gain > 0:
+                start, damping = better, damping / 5
+                if gain < 1e-5:
+                    break
+            else:
+                damping *= 8
+                if damping > 1e6:
+                    break
+    path = fly(start[None], frames)[0]
+    return path, np.linalg.norm(to_pixels(matrix, path[when]) - seen, axis=1)
+
+
+def grade(corners, frame_size, path, reception, following, side, receiver=None):
+    """(grade or None if unsure, metres from the setter's spot or None).
+
+    path: [(frame, x, y, ...)] of the ball. following: (frame, type, team) of the next touch.
+    receiver: where their feet are, in court metres, if known.
+    """
+    frame, kind, team = following
+    points = np.array([(p[0] - reception, p[1], p[2]) for p in path if reception + 2 <= p[0] <= frame - 2], float)
+    matrix = camera_matrix(corners, *frame_size)
+    if matrix is None or len(points) < FEWEST:
+        return None, None
+    near = side == "near"
+    height = None if kind != "set" else NEAR_SET if near else FAR_SET
+    for feet in [None] if receiver is None else [receiver, None]:  # they may be someone else's
+        flight, errors = fit_flight(matrix, points, frame - reception, near, height, feet,
+                                    over=bool(team) and team != side)
+        fitting = (errors < STRAY).sum()
+        if fitting >= max(FEWEST, FITTING * len(points)):
+            break
+    else:
+        return None, None  # the ball was lost, or a touch in between was missed
+    x, y, _ = flight[-1]
+    from_net = 9 - y if near else y - 9
+    if kind == "floor":
+        return ("=" if from_net > 0 else "/"), None
+    if team != side:
+        return ("/" if team else None), None  # over the net
+    if from_net < -1:
+        return None, None
+    metres = float(np.hypot(x - (6 if near else 3), max(from_net, 0)))
+    return next(name for name, limit in ZONES if metres <= limit), metres
+
+
+def summary(grades):
+    """One line for a team's grades; None is unsure and counts only as such."""
+    known = [g for g in grades if g]
+    line = f"{len(grades)} receptions"
+    if known:
+        line += (f", {sum(g in POSITIVE for g in known) / len(known):.0%} positive, "
+                 f"{known.count('#') / len(known):.0%} perfect ({' '.join(known)})")
+    return line + (f", {len(grades) - len(known)} unsure" if len(known) < len(grades) else "")

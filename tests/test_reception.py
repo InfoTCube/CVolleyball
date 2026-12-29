@@ -1,0 +1,55 @@
+"""Run with: python tests/test_reception.py"""
+import sys
+from pathlib import Path
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).parents[1] / "src"))
+from reception import COURT, camera_matrix, fly, grade, summary, to_pixels
+
+CORNERS = [(148, 997), (1743, 1001), (1243, 460), (540, 449)]  # tests/ex1.png
+
+
+def flight(start, end, frames):
+    """Pixels of a ball that flies between two points in metres, every frame."""
+    start, end = np.array(start, float), np.array(end, float)
+    speed = np.zeros(3)
+    for _ in range(20):  # aim, see where it lands, correct
+        path = fly(np.r_[start, speed][None], frames)[0]
+        speed += (end - path[-1]) / (frames / 30)
+    pixels = to_pixels(camera_matrix(CORNERS, 1920, 1080), path)
+    return [(100 + i, x, y, 20) for i, (x, y) in enumerate(pixels)]
+
+
+def test_camera():
+    matrix = camera_matrix(CORNERS, 1920, 1080)
+    # The fit assumes a perfect lens, so allow a few pixels
+    assert np.abs(to_pixels(matrix, np.c_[COURT, np.zeros(4)]) - CORNERS).max() < 15
+    assert to_pixels(matrix, np.array([4.5, 9, 2.43]))[1] < to_pixels(matrix, np.array([4.5, 9, 0]))[1]
+
+
+def test_grade():
+    size = (1920, 1080)
+    for end, expected in [((6, 8.5, 2.5), "#"), ((4.2, 8, 2.5), "+"), ((3, 7, 2.5), "!"), ((3, 3.5, 2.5), "-")]:
+        path = flight((4, 3, 0.7), end, 40)
+        path[10] = (110, 50, 50, 20)  # another ball
+        got, metres = grade(CORNERS, size, path, 100, (140, "set", "near"), "near")
+        assert got == expected, (end, got, metres)
+    assert grade(CORNERS, size, flight((4, 15, 0.7), (3.3, 9.6, 2.6), 40), 100, (140, "set", "far"), "far")[0] == "#"
+    path = flight((4, 3, 0.7), (6, 8.5, 2.5), 40)
+    assert grade(CORNERS, size, path, 100, (140, "attack", "far"), "near") == ("/", None)
+    assert grade(CORNERS, size, path[:8], 100, (140, "set", "near"), "near") == (None, None)  # hardly seen
+    bounced = path[:20] + [(f, x + 15 * (f - 119), y, s) for f, x, y, s in path[20:]]
+    assert grade(CORNERS, size, bounced, 100, (140, "set", "near"), "near")[0] is None  # a touch was missed
+
+
+def test_summary():
+    assert summary(["#", "+", "-", "!", None]) == "5 receptions, 50% positive, 25% perfect (# + - !), 1 unsure"
+    assert summary([]) == "0 receptions"
+
+
+if __name__ == "__main__":
+    test_camera()
+    test_grade()
+    test_summary()
+    print("ok")

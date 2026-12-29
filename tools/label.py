@@ -3,6 +3,7 @@
 python tools/label.py frames            boxes for the frames from pick_frames.py
 python tools/label.py touches clip.mp4  touches, their types and sides, saved to clip.touches.json
 python tools/label.py court clip.mp4    the 4 court corners, saved to clip.court.json
+python tools/label.py receptions        grades for the receptions in all marked clips, saved to clip.receptions.json
 """
 import argparse
 import json
@@ -17,6 +18,8 @@ sys.path.insert(0, str(Path(__file__).parents[1] / "src"))
 DATA = Path(__file__).parents[1] / "data" / "ball"
 WINDOW = "Label"
 TYPES = ["serve", "reception", "bump", "set", "attack", "block", "floor", "other"]  # keys 1 to 8
+GRADES = ["# perfect", "+ positive: a quick attack is possible", "! neutral: only high sets",
+          "- poor: emergency set", "/ over the net", "= point lost"]  # keys 1 to 6
 
 
 def text(image, line):
@@ -164,13 +167,58 @@ def label_touches(video):
             return
 
 
+def label_receptions():
+    """Plays each marked reception in a loop until it is graded. The program's own grade is never shown."""
+    from score_touches import marked_clips  # slow to load, and only needed here
+    todo = [(clip, frame) for clip in marked_clips()
+            for frame, (kind, _) in sorted(load_touches(clip.with_suffix(".touches.json")).items()) if kind == "reception"]
+    grades = {clip: json.loads(clip.with_suffix(".receptions.json").read_text())
+              if clip.with_suffix(".receptions.json").exists() else {} for clip, _ in todo}
+    index = next((i for i, (clip, frame) in enumerate(todo) if str(frame) not in grades[clip]), 0)
+    cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
+    while 0 <= index < len(todo):
+        clip, frame = todo[index]
+        after = min((f for f in load_touches(clip.with_suffix(".touches.json")) if f > frame), default=frame + 45)
+        cap = cv2.VideoCapture(str(clip))
+        cap.set(cv2.CAP_PROP_POS_FRAMES, max(frame - 30, 0))
+        views = []
+        for number in range(max(frame - 30, 0), after + 25):
+            ok, view = cap.read()
+            if not ok:
+                break
+            for i, name in enumerate(GRADES):
+                chosen = grades[clip].get(str(frame)) == name[0]
+                cv2.putText(view, f"{i + 1}  {name}", (30, 60 + 45 * i), cv2.FONT_HERSHEY_SIMPLEX, 1.1,
+                            (0, 0, 255) if chosen else (0, 255, 255), 3)
+            if number in (frame, after):
+                cv2.rectangle(view, (0, 0), (view.shape[1] - 1, view.shape[0] - 1), (0, 0, 255), 20)
+            text(view, f"{index + 1}/{len(todo)}  {clip.stem}   1 to 6 = grade   A/D = back/next   Esc = quit")
+            views += [view] * (15 if number == after else 1)  # hold the picture at the next touch
+        key = 255
+        while key not in (27, ord("a"), ord("d")) and not 0 <= key - ord("1") < len(GRADES):
+            for view in views:
+                cv2.imshow(WINDOW, view)
+                key = cv2.waitKey(33) & 0xFF
+                if key != 255:
+                    break
+        if key == 27:
+            return
+        if 0 <= key - ord("1") < len(GRADES):
+            grades[clip][str(frame)] = GRADES[key - ord("1")][0]
+            clip.with_suffix(".receptions.json").write_text(json.dumps(grades[clip]))
+        index = max(index + (-1 if key == ord("a") else 1), 0)
+    print("All receptions graded")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("mode", choices=["frames", "touches", "court"])
+    parser.add_argument("mode", choices=["frames", "touches", "court", "receptions"])
     parser.add_argument("video", nargs="?", type=Path)
     args = parser.parse_args()
     if args.mode == "frames":
         label_frames()
+    elif args.mode == "receptions":
+        label_receptions()
     elif not args.video:
         parser.error(f"{args.mode} needs a video")
     elif args.mode == "touches":

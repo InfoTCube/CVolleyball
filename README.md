@@ -5,7 +5,7 @@ Goal of this program is to automate the technical assessment of volleyball recep
 
 ![Six receptions graded, from perfect to an overpass](examples/receptions.gif)
 
-*Receptions graded by how close the pass gets to the setter's spot, using the zones from the [German league's scouting codebook](https://rtk.volleyball.sport-iat.de/fileadmin/user_upload/DVV-Volleyball/26-05-18_Codebook_2027.pdf). A preview: the touches were marked by hand, and grading isn't part of the program yet.*
+*Receptions graded by how close the pass gets to the setter's spot, using the zones from the [German league's scouting codebook](https://rtk.volleyball.sport-iat.de/fileadmin/user_upload/DVV-Volleyball/26-05-18_Codebook_2027.pdf). The touches in this video were marked by hand and its graphics were added for it; the live view shows the grade and the distance as text.*
 
 ![A rally with each touch named and given to a team](examples/touch_teams.gif)
 
@@ -17,15 +17,19 @@ Goal of this program is to automate the technical assessment of volleyball recep
 - **Touch types:** serve, reception, set, attack, bump, block and floor.
 - **Who touched it:** the player at the ball is found with one zoomed-in look per touch.
 - **Which team:** near or far side, from where the player stands relative to the net. Needs the court corners (`--court`).
+- **Reception grades:** `#` perfect, `+` positive, `!` neutral, `-` poor, `/` over the net, `=` point lost, or unsure when the ball was not seen well enough. A summary for each side is printed at the end. Needs the court corners.
 - **Difficult footage:** handles the ball leaving the picture, spare balls held by ball kids, and interlaced video.
 
 **Accuracy so far**, on 240 hand-marked touches and bounces in 16 clips, each clip judged by touch settings learned only from the other 15: 186 found with 19 false alarms, 163 of those 186 with the right type, and 162 of 171 on the right side of the net. Expect less in a new gym: in the last test on three gyms the program had never seen, just before the latest changes, it found 40 of 55 with 8 false alarms.
+
+Of 39 receptions graded by hand, the program graded 22 on its own: 18 agree on positive or not, 12 have exactly the same grade. It was unsure about 9 and did not find 8. The settings were chosen on these same clips, so expect less on new ones.
 
 ## 🏐 How it works
 1. A small YOLO model looks for the ball in a window around its last position, or scans the whole picture when it is lost.
 2. The tracker picks the ball that fits the expected path and ignores ones that stay still.
 3. A free ball follows a smooth curve, so a sudden kink in its path is a touch or a bounce.
 4. Each possible touch is scored by how the ball moves, where it is and who is near. The court corners also tell how large a ball lying on the floor would look there, which gives away floor bounces. Then the most likely story of the whole rally wins, so later touches can correct earlier ones: a reception follows a serve, an attack follows a set, and the ball changes sides after an attack.
+5. For a reception, the court corners give the camera's position, and gravity and air resistance then leave only one flight in metres that fits the pass. Where it meets the next touch gives the distance from the setter's spot: up to 1 m is perfect, 2.75 m positive, 4.5 m neutral.
 
 The model started from `yolo11n-volleyball.pt` in [jadidimohammad/volleyball-tracking](https://github.com/jadidimohammad/volleyball-tracking), trained on the "Volleyvision" dataset (~17,000 images). It was then retrained in two rounds on 1,083 labelled frames from this kind of footage. On 251 held-out frames, many picked because the ball is hard to see, its precision is 0.84 and its recall 0.70.
 
@@ -53,7 +57,7 @@ Run the main analysis script, specifying the path to your volleyball video.
 ```bash
 python src/ball_tracking.py path/to/video.mp4
 ```
-Options: `-o out.mp4` saves the annotated video, `--court` lets you click the 4 court corners (saved next to the video, needed to tell the teams apart), `--no-show` runs without a window. The first run exports the model to OpenVINO, which makes it faster on a CPU.
+Options: `-o out.mp4` saves the annotated video, `--court` lets you click the 4 court corners (saved next to the video, needed to tell the teams apart and to grade receptions), `--no-show` runs without a window. The first run exports the model to OpenVINO, which makes it faster on a CPU.
 
 ### Improving ball detection
 ```bash
@@ -63,11 +67,12 @@ python tools/pack_colab.py                          # pack them for training
 ```
 Then open `tools/train_colab.ipynb` in [Google Colab](https://colab.research.google.com) and follow the steps at the top.
 
-`python tools/label.py touches rally.mp4` marks the real touches in a clip with their type (keys 1 to 8) and side of the net (W far, S near). `python tools/label.py court rally.mp4` marks the 4 court corners. `python tools/score_touches.py` then checks the touch counter against every marked clip in `tests` and `data/clips`, and `python tools/train_rally.py` learns from them. The more rallies are marked, the better it gets.
+`python tools/label.py touches rally.mp4` marks the real touches in a clip with their type (keys 1 to 8) and side of the net (W far, S near). `python tools/label.py court rally.mp4` marks the 4 court corners, and `python tools/label.py receptions` lets you grade the marked receptions yourself. `python tools/score_touches.py` then checks the touches and grades against every marked clip in `tests` and `data/clips`, and `python tools/train_rally.py` learns from them. The more rallies are marked, the better it gets.
 
 ### Checks
 ```bash
 python tests/test_ball_tracking.py
+python tests/test_reception.py
 python tests/test_tools.py
 python tools/score_touches.py   # touch counter against the hand-marked clips
 ```
@@ -82,8 +87,8 @@ Most important first. Frame numbers are from the hand-marked clips.
 6. **End of a rally:** many false touches come when the ball is already dead, because the last bounce was missed or called something else. Who won the rally is not known yet either.
 7. **Court corners:** have to be clicked once per video.
 8. **Other formats:** the limits are in pixels and frames, so only 1080p at 30 FPS from behind the court works well.
-9. **More marked rallies:** 16 clips are few to learn from, especially blocks.
+9. **Reception grades on the far side:** the low camera makes the distance from the net uncertain there, by up to about a metre, so a grade can be one step off. How high the pass was is not graded.
+10. **More marked rallies:** 16 clips are few to learn from, especially blocks.
 
 ## 🔮 Next
-- **Reception scoring:** build the grading from the first video into the program.
 - Match reports.
