@@ -63,6 +63,8 @@ def test_choose_ball():
         tracker.choose_ball([held])
     assert tracker.choose_ball([held]) is None  # a ballboy's ball is ignored
     assert tracker.choose_ball([held, ball(900, 300, 0.4)])[1] == 0.4
+    for i in range(200):  # a yellow shirt in the crowd, looked at now and then while searching
+        assert tracker.choose_ball([held] if i % 6 == 0 else []) is None
 
     tracker = BallTracker()
     tracker.last_center, tracker.velocity = (500, 500), (20, 0)
@@ -119,6 +121,20 @@ def test_frame_rates():
             assert any(abs(time - real) < 0.07 for time in found[fps]), (fps, found[fps])
 
 
+def test_video_ends_after_reception():
+    tracker = BallTracker()
+    tracker.court_corners, tracker.frame_size = [[300, 1000], [1620, 1000], [1250, 500], [670, 500]], (1920, 1080)
+    tracker.path.extend((100 + t, 900 + 3 * t, 600 - 12 * t, 25) for t in range(20))
+    tracker.frame_count = 120
+    tracker.story, tracker.contacts = [(100, "reception", "far")], [("reception", None)]
+    tracker.grade_receptions()
+    assert not tracker.receptions  # the next touch may still come
+    tracker.ended = True
+    tracker.grade_receptions()
+    mark, _, _, sure = tracker.receptions[100][1].result()
+    assert mark and not sure
+
+
 def test_count_touches():
     tracker = BallTracker()
     x, y, path = 600, 300, []
@@ -137,18 +153,18 @@ def test_count_touches():
 
 
 def rally_of(*touches):
-    """A Rally that knows the order of play; each touch: (frame, kinds it looks like, side seen, ball size, speed down after it, far_server, leaves, arrives)."""
+    """A Rally that knows the order of play; each touch: (frame, kinds it looks like, side seen, ball size, speed down after it, far_server, leaves, arrives, tossed)."""
     count = len(KINDS)
     order = np.full((count, count), -4.0)
     for a, b in (("serve", "reception"), ("reception", "set"), ("set", "attack"), ("attack", "bump"), ("attack", "block")):
         order[KINDS.index(a), KINDS.index(b)] = -0.5
-    rally = Rally({"mean": np.zeros(6 + count), "spread": np.ones(6 + count),
-                   "weights": np.vstack([np.zeros((6, count)), np.eye(count), np.zeros(count)]),
+    rally = Rally({"mean": np.zeros(12 + count), "spread": np.ones(12 + count),
+                   "weights": np.vstack([np.zeros((12, count)), np.eye(count), np.zeros(count)]),
                    "usual": np.zeros(count), "order": order, "gap_mean": np.full((count, count), 3.4),
                    "gap_spread": np.full((count, count), 0.8)})
     for touch in touches:
-        frame, looks_like, side, size, falling, far_server, leaves, arrives = *touch, *(25, 0, None, None, None)[len(touch) - 3:]
-        features = [0] * 5 + [falling / 20] + [3.0 * (kind in looks_like) for kind in KINDS]
+        frame, looks_like, side, size, falling, far_server, leaves, arrives, tossed = *touch, *(25, 0, None, None, None, 0)[len(touch) - 3:]
+        features = [0] * 5 + [falling / 20] + [0] * 5 + [tossed] + [3.0 * (kind in looks_like) for kind in KINDS]
         rally.add({"frame": frame, "size": size, "features": features, "reach": [(0, side, None)] if side else [],
                    "far_server": far_server, "leaves": leaves, "arrives": arrives})
     return [(touch["frame"], kind, team) for touch, kind, team in rally.story()]
@@ -181,6 +197,9 @@ def test_rally():
     # an attack at the net looks like a serve, but nobody stands behind the end line
     assert rally_of((10, ["serve", "attack"], 0, 35, 0, True))[0][1:] == ("serve", "far")
     assert rally_of((10, ["serve", "attack"], 0, 35, 0, False))[0][1:] != ("serve", "far")
+    # a camera zoomed in makes a far server's ball look large, but the toss gives it away
+    for tossed, team in ((0, "near"), (1, "far")):
+        assert rally_of((10, ["serve"], 0, 36, 0, True, None, None, tossed))[0][1:] == ("serve", team)
     # only the first touch after a serve is a reception
     assert rally_of((35, ["reception"], 1, 36)) == [(35, "bump", "near")]
     # an unclear touch is only the next serve after a pause
@@ -249,6 +268,7 @@ if __name__ == "__main__":
     test_stripes()
     test_kinks()
     test_count_touches()
+    test_video_ends_after_reception()
     test_frame_rates()
     test_travel()
     test_rally()

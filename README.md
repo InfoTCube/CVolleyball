@@ -66,7 +66,7 @@ python tools/pick_frames.py match.mp4 --count 800   # pick the most useful frame
 python tools/label.py frames                        # label them
 python tools/pack_colab.py                          # pack them for training
 ```
-Then open `tools/train_colab.ipynb` in [Google Colab](https://colab.research.google.com) and follow the steps at the top.
+Then open `tools/train_colab.ipynb` in [Google Colab](https://colab.research.google.com) or [Kaggle](https://www.kaggle.com) and follow the steps at the top.
 
 `python tools/label.py touches rally.mp4` marks the real touches in a clip with their type (keys 1 to 8) and side of the net (W far, S near). `python tools/label.py court rally.mp4` marks the 4 court corners, and `python tools/label.py receptions` lets you grade the marked receptions yourself. `python tools/score_touches.py` then checks the touches and grades against every marked clip in `tests` and `data/clips`, and `python tools/train_rally.py` learns from them. The more rallies are marked, the better it gets.
 

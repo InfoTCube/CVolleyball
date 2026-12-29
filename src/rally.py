@@ -12,6 +12,7 @@ import numpy as np
 KINDS = ["none", "serve", "reception", "bump", "set", "attack", "block", "floor", "other"]
 SERVE, BLOCK = KINDS.index("serve"), KINDS.index("block")
 FALLING = 5  # in the features: how fast the ball moves down after the touch, in 20 px/frame
+TOSSED = 11  # and whether it looks like a toss and a serve
 SIDES = ["near", "far"]
 NO_TEAM = ("floor", "other")
 # Chance that the next touch is by the same team, after each type of touch
@@ -73,6 +74,8 @@ class Rally:
             if touch["reach"] and touch["reach"][0][1] > 0.5:  # or a near serve, with the ball seen too small
                 score[SERVE, 0] = max(score[SERVE, 0], score[SERVE, 1] - 2)
             score[SERVE, 1] -= 4
+        if touch.get("far_server") and touch["features"][TOSSED]:  # surely far, even if the camera is zoomed in
+            score[SERVE, 1] += 2
         if touch.get("leaves"):  # a server bouncing or tossing the ball keeps it close
             distance, growth = touch["leaves"]
             score[SERVE] -= 4 * np.array([growth > 0.93, distance < 5])

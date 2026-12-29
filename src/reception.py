@@ -121,7 +121,7 @@ def at_height(matrix, pixel, height):
 def grade(corners, frame_size, path, reception, following, side, receiver=None, spot=SPOT, zones=ZONES):
     """(grade, metres from the setter's spot or None, [(x, y, height), ...] of the ball, whether that is sure).
 
-    When the ball was hardly seen the grade is the best guess: right about positive or not in 10 of 11 graded by hand.
+    When the ball was hardly seen the grade is only the best guess, wrong about half the time.
     None only if the court corners make no sense.
 
     path: [(frame, x, y, ...)] of the ball. following: (frame, type, team) of the next touch.

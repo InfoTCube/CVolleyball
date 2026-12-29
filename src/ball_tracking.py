@@ -3,7 +3,7 @@ import json
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from math import ceil
+from math import ceil, dist
 from pathlib import Path
 from queue import Empty, Queue
 from threading import Event, Thread
@@ -30,6 +30,7 @@ TOUCH_CONTEXT = 12  # frames looked at on each side to pick the strongest ones
 MAX_SPEED = 110  # px/frame; anything faster is the tracker switching to another ball
 LOW_CONFIDENCE = 0.1  # enough for a detection right where the ball should be
 STILL_FRAMES = 3  # something seen this often in one spot is not a ball in flight
+MEMORY = 300  # frames; a yellow shirt in the crowd is forgotten too soon with less
 HELD_FRAMES = 20  # a ball seen this often in one spot is being held, not played
 NEAR_BALL = 32  # px; ball size when the server is on the camera's side
 SERVE_Y = 450  # px from the top; serves are hit above this, floor bounces are below
@@ -37,6 +38,7 @@ SERVE_Y = 450  # px from the top; serves are hit above this, floor bounces are b
 # Who touched it
 REACH = 0.45  # from the ball to a person, as a share of that person's height
 NET = 9  # metres from the near baseline
+PASS = 45  # frames; about how long a pass takes, for when the video ends before the next touch
 LOST = 90  # frames; no pass stays in the air for three seconds, so nobody reached it
 END_LINE = 17.5  # metres; the far end line is at 18, and feet are cut off by a net or a board now and then
 JUMP = 8  # metres; someone jumping at the net can look this much further away than they are
@@ -286,8 +288,9 @@ class BallTracker:
         self.striped_frames = 0  # frames that looked interlaced
         self.checked_frame = None
         self.frames_seen = 0
-        self.recent = deque(maxlen=round(2 * FPS))  # ball positions seen in each of the last frames
+        self.recent = deque(maxlen=MEMORY)  # ball positions seen in each of the last frames
         self.path = deque()  # (time, x, y, size) in the last 10 s of real detections, for finding touches and grading passes
+        self.ended = False
         self.judged = -TOUCH_WINDOW - 1  # the last moment looked at for a touch
         self.kinks = deque(maxlen=2 * TOUCH_CONTEXT + 1)  # (frame, kink, (velocity before, after))
         self.rally = Rally()
@@ -345,7 +348,7 @@ class BallTracker:
         self.tick = self.step * FPS / fps  # time between the frames that are used, in 1/30 s
         if abs(self.tick - 1) < 0.01:  # 29.97
             self.tick = 1
-        self.recent = deque(maxlen=round(2 * FPS / self.tick))
+        self.recent = deque(maxlen=round(MEMORY / self.tick))
         self.frames = deque(maxlen=ceil(24 / self.tick) + 1)
         self.MAX_MISSED_FRAMES = round(10 / self.tick)
         self.MAX_OUT_FRAMES = round(90 / self.tick)
@@ -436,11 +439,12 @@ class BallTracker:
         """Pick the ball in play from [(bbox, confidence), ...], or None."""
         balls = [(np.array([(b[0] + b[2]) / 2, (b[1] + b[3]) / 2]), b, c) for b, c in found]
         balls_before = list(self.recent)
-        self.recent.append([center for center, _, _ in balls])
+        self.recent.append([tuple(center.tolist()) for center, _, _ in balls])
 
         def times_seen_here(center, bbox):
             radius = 0.7 * max(bbox[2] - bbox[0], bbox[3] - bbox[1])
-            return sum(any(np.hypot(*(center - other)) < radius for other in frame) for frame in balls_before)
+            here = tuple(center.tolist())
+            return sum(any(dist(here, other) < radius for other in frame) for frame in balls_before)
 
         balls = [(center, b, c, times_seen_here(center, b)) for center, b, c in balls]
         balls = [ball for ball in balls if ball[3] < HELD_FRAMES / self.tick]
@@ -626,8 +630,10 @@ class BallTracker:
             if (following[0] if following else self.now) - frame >= LOST or following and following[1] == "serve":
                 self.receptions[frame] = team, self.grading.submit(lambda: ("=", None, None, False))
                 continue
-            if not following:
+            cut = not following
+            if cut and not self.ended:
                 continue
+            following = following or (frame + PASS, "set", team)
             receiver = None
             if player and team == "near":  # on the far side the net and other players hide the feet
                 x, y = court_position(self.court_corners, ((player[0] + player[2]) / 2, player[3]))
@@ -638,7 +644,8 @@ class BallTracker:
                 self.graded[key] = self.grading.submit(
                     grade, self.court_corners, self.frame_size, list(self.path), frame, following, team, receiver,
                     self.setter_spot, self.zones)
-            self.receptions[frame] = team, self.graded[key]
+            result = self.graded[key]
+            self.receptions[frame] = team, self.grading.submit(lambda r=result: (*r.result()[:3], False)) if cut else result
 
     def finish(self):
         """Judge the last touches; call when the video ends."""
@@ -647,6 +654,8 @@ class BallTracker:
             self.frame_count += 1
             self.count_touches({'is_detected': False})
         self.frame_count = frames
+        self.ended = True
+        self.grade_receptions()
 
     def measure_touch(self, frame, before, after):
         """Everything rally.py needs, with one zoomed-in look at the people around the ball."""
