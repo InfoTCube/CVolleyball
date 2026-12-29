@@ -117,17 +117,19 @@ def test_count_touches():
 
 
 def rally_of(*touches):
-    """A Rally that knows the order of play; each touch: (frame, kinds it looks like, side seen, ball size)."""
+    """A Rally that knows the order of play; each touch: (frame, kinds it looks like, side seen, ball size, speed down after it)."""
     count = len(KINDS)
     order = np.full((count, count), -4.0)
     for a, b in (("serve", "reception"), ("reception", "set"), ("set", "attack"), ("attack", "bump"), ("attack", "block")):
         order[KINDS.index(a), KINDS.index(b)] = -0.5
-    rally = Rally({"mean": np.zeros(count), "spread": np.ones(count), "weights": np.vstack([np.eye(count), np.zeros(count)]),
+    rally = Rally({"mean": np.zeros(6 + count), "spread": np.ones(6 + count),
+                   "weights": np.vstack([np.zeros((6, count)), np.eye(count), np.zeros(count)]),
                    "usual": np.zeros(count), "order": order, "gap_mean": np.full((count, count), 3.4),
                    "gap_spread": np.full((count, count), 0.8)})
-    for frame, looks_like, side, *size in touches:
-        features = [3.0 * (kind in looks_like) for kind in KINDS]
-        rally.add({"frame": frame, "size": size[0] if size else 25, "features": features, "reach": [(0, side, None)] if side else []})
+    for touch in touches:
+        frame, looks_like, side, size, falling = *touch, *(25, 0)[len(touch) - 3:]
+        features = [0] * 5 + [falling / 20] + [3.0 * (kind in looks_like) for kind in KINDS]
+        rally.add({"frame": frame, "size": size, "features": features, "reach": [(0, side, None)] if side else []})
     return [(touch["frame"], kind, team) for touch, kind, team in rally.story()]
 
 
@@ -142,6 +144,10 @@ def test_rally():
         (35, "reception", "near"), (80, "set", "near"), (110, "attack", "near")]
     # a large ball at the serve and a small one at the reception: served from the near side
     assert rally_of((10, ["serve"], 0, 40), (35, ["reception"], 0, 18))[1:] == [(35, "reception", "far")]
+    # a blocker is nearest, but the ball drops fast towards the camera: a far attack, unless it is slow
+    unclear = (10, ["serve"], 0, 36), (35, ["reception"], 0, 28), (80, ["set"], 0)
+    assert rally_of(*unclear, (110, ["attack"], 0.5, 25, 50))[-1] == (110, "attack", "far")
+    assert rally_of(*unclear, (110, ["attack"], 0.5, 25, 10))[-1] == (110, "attack", "near")
     # later touches settle an unclear one
     assert rally_of(serve, (35, ["set", "reception"], 1), (80, ["set"], 1))[1][1] == "reception"
 

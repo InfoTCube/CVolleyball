@@ -39,7 +39,7 @@ def classify(confidences, out):
     for i, confidence in enumerate(confidences):
         near = lambda distance: any(j in found for j in range(i - distance, i + distance + 1) if j != i)
         if confidence is None:
-            lost = found & set(range(i - 10, i)) and found & set(range(i + 1, i + 11))  # seen before and after
+            lost = found & set(range(i - 20, i)) and found & set(range(i + 1, i + 21))  # seen before and after
             groups["missed" if lost and not out[i] else "random"].append(i)
         elif not near(2):
             groups["suspicious"].append(i)  # a lone detection is often a shoe or a shirt

@@ -22,14 +22,14 @@ Goal of this program is to automate the technical assessment of volleyball recep
 
 **Accuracy so far**, on 240 hand-marked touches and bounces in 16 clips, each clip judged by touch settings learned only from the other 15: 186 found with 19 false alarms, 163 of those 186 with the right type, and 162 of 171 on the right side of the net. Expect less in a new gym: in the last test on three gyms the program had never seen, just before the latest changes, it found 40 of 55 with 8 false alarms.
 
-Of 39 receptions graded by hand, the program graded 22 on its own: 18 agree on positive or not, 12 have exactly the same grade. It was unsure about 9 and did not find 8. The settings were chosen on these same clips, so expect less on new ones.
+Of 39 receptions graded by hand, the program graded 23 on its own: 22 agree on positive or not, 16 have exactly the same grade. It was unsure about 8 and did not find 8. The settings were chosen on these same clips, so expect less on new ones.
 
 ## 🏐 How it works
 1. A small YOLO model looks for the ball in a window around its last position, or scans the whole picture when it is lost.
 2. The tracker picks the ball that fits the expected path and ignores ones that stay still.
 3. A free ball follows a smooth curve, so a sudden kink in its path is a touch or a bounce.
 4. Each possible touch is scored by how the ball moves, where it is and who is near. The court corners also tell how large a ball lying on the floor would look there, which gives away floor bounces. Then the most likely story of the whole rally wins, so later touches can correct earlier ones: a reception follows a serve, an attack follows a set, and the ball changes sides after an attack.
-5. For a reception, the court corners give the camera's position, and gravity and air resistance then leave only one flight in metres that fits the pass. Where it meets the next touch gives the distance from the setter's spot: up to 1 m is perfect, 2.75 m positive, 4.5 m neutral.
+5. For a reception, the court corners give the camera's position, and gravity and air resistance then leave only one flight in metres that fits the pass. Where it meets the next touch gives the distance from the setter's spot: up to 1 m is perfect, 2.75 m positive, 4.5 m neutral. A pass lower than about 2 m at the setter is neutral at best.
 
 The model started from `yolo11n-volleyball.pt` in [jadidimohammad/volleyball-tracking](https://github.com/jadidimohammad/volleyball-tracking), trained on the "Volleyvision" dataset (~17,000 images). It was then retrained in two rounds on 1,083 labelled frames from this kind of footage. On 251 held-out frames, many picked because the ball is hard to see, its precision is 0.84 and its recall 0.70.
 
@@ -87,7 +87,7 @@ Most important first. Frame numbers are from the hand-marked clips.
 6. **End of a rally:** many false touches come when the ball is already dead, because the last bounce was missed or called something else. Who won the rally is not known yet either.
 7. **Court corners:** have to be clicked once per video.
 8. **Other formats:** the limits are in pixels and frames, so only 1080p at 30 FPS from behind the court works well.
-9. **Reception grades on the far side:** the low camera makes the distance from the net uncertain there, by up to about a metre, so a grade can be one step off. How high the pass was is not graded.
+9. **Reception grades on the far side:** the low camera makes the distance from the net uncertain there, by up to about a metre, so a grade can be one step off.
 10. **More marked rallies:** 16 clips are few to learn from, especially blocks.
 
 ## 🔮 Next

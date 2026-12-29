@@ -30,7 +30,8 @@ def test_camera():
 
 def test_grade():
     size = (1920, 1080)
-    for end, expected in [((6, 8.5, 2.5), "#"), ((4.2, 8, 2.5), "+"), ((3, 7, 2.5), "!"), ((3, 3.5, 2.5), "-")]:
+    for end, expected in [((6, 8.5, 2.5), "#"), ((4.2, 8, 2.5), "+"), ((3, 7, 2.5), "!"), ((3, 3.5, 2.5), "-"),
+                          ((6, 8.5, 1.5), "!")]:  # at the spot, but too low
         path = flight((4, 3, 0.7), end, 40)
         path[10] = (110, 50, 50, 20)  # another ball
         got, metres = grade(CORNERS, size, path, 100, (140, "set", "near"), "near")

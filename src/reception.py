@@ -16,6 +16,7 @@ POSITIVE = ("#", "+")
 # Usual height of a set and its spread, in metres
 # ponytail: matched by eye to 5 setters on the far side; finding their feet before the jump would replace the guess
 NEAR_SET, FAR_SET = (2.5, 0.25), (2.8, 0.15)
+LOW = 2.05  # metres; a pass this low at the setter is neutral at best, as it was in every hand-graded one
 FPS = 30  # ponytail: like every limit in ball_tracking.py; pass the real rate to support others
 DRAG = 0.01  # 1/m, slows the ball by this times its speed squared; fits passes from receivers with visible feet best
 STRAY = 9  # px; detections further than this from the flight are not the ball
@@ -132,7 +133,10 @@ def grade(corners, frame_size, path, reception, following, side, receiver=None):
     if from_net < -1:
         return None, None
     metres = float(np.hypot(x - (6 if near else 3), max(from_net, 0)))
-    return next(name for name, limit in ZONES if metres <= limit), metres
+    mark = next(name for name, limit in ZONES if metres <= limit)
+    if kind == "set" and flight[-1][2] < LOW and mark in POSITIVE:
+        mark = "!"
+    return mark, metres
 
 
 def summary(grades):
