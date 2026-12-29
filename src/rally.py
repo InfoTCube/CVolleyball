@@ -151,4 +151,13 @@ class Rally:
                 story[i] = (touch, "reception" if served and kind == "reception" or unseen_serve else "bump", team)
             elif kind == "reception":
                 story[i] = (touch, "bump", team)
-        return story
+        # After a pause nothing counts until the next serve: the ball is only being passed back to the server
+        rallies, playing = [], True
+        for i, (touch, kind, team) in enumerate(story):
+            if kind in ("serve", "reception"):
+                playing = True
+            elif i and touch["frame"] - story[i - 1][0]["frame"] >= SERVE_PAUSE:
+                playing = False
+            if playing:
+                rallies.append((touch, kind, team))
+        return rallies

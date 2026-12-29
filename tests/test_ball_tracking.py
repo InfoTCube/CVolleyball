@@ -206,8 +206,11 @@ def test_rally():
     for pause, kind in ((120, "attack"), (160, "serve")):
         assert rally_of(serve, reception, (35 + pause, ["serve", "attack"], 0, 35, 0, True))[-1][1] == kind
     # no serve flies for three seconds, so the reception was missed; after a longer pause the next serve was, if the ball flew in
-    for flight, arrives, kind in ((30, None, "reception"), (90, None, "bump"), (170, (10, 0.8), "reception"), (170, (3, 0.9), "bump")):
+    for flight, arrives, kind in ((30, None, "reception"), (90, None, "bump"), (170, (10, 0.8), "reception")):
         assert rally_of(serve, (10 + flight, ["reception"], 1, 36, 0, None, None, arrives))[-1][1] == kind
+    # after a pause the ball is only passed back to the server, until the next serve
+    back = 180, ["reception"], 1, 36, 0, None, None, (3, 0.9)
+    assert [touch[0] for touch in rally_of(serve, back, (450, ["serve"], 0), (475, ["reception"], 1))] == [10, 450, 475]
     # a player bouncing the ball before the serve
     assert rally_of((10, ["serve", "bump"], 1, 40, 0, None, (9, 0.6)))[0][1] == "serve"
     assert rally_of((10, ["serve", "bump"], 1, 40, 0, None, (3, 1.0)))[0][1] != "serve"
