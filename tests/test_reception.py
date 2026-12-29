@@ -34,18 +34,32 @@ def test_grade():
                           ((6, 8.5, 1.5), "!")]:  # at the spot, but too low
         path = flight((4, 3, 0.7), end, 40)
         path[10] = (110, 50, 50, 20)  # another ball
-        got, metres = grade(CORNERS, size, path, 100, (140, "set", "near"), "near")
-        assert got == expected, (end, got, metres)
+        got, metres, _, sure = grade(CORNERS, size, path, 100, (140, "set", "near"), "near")
+        assert got == expected and sure, (end, got, metres)
+    path = flight((4, 3, 0.7), (4.2, 8, 2.5), 40)  # about 1.8 m from the usual spot
+    assert grade(CORNERS, size, path, 100, (140, "set", "near"), "near", spot=5)[0] == "#"
+    assert grade(CORNERS, size, path, 100, (140, "set", "near"), "near", zones=(0.5, 1, 4))[0] == "!"
     assert grade(CORNERS, size, flight((4, 15, 0.7), (3.3, 9.6, 2.6), 40), 100, (140, "set", "far"), "far")[0] == "#"
+    # The same pass filmed at 24 and 25 fps, so between the 1/30 s frames
+    path = np.array(flight((4, 3, 0.7), (4.2, 8, 2.5), 40), float)
+    expected = grade(CORNERS, size, path, 100, (140, "set", "near"), "near")[1]
+    for fps in (24, 25):
+        times = np.arange(100, 140, 30 / fps)
+        slower = np.stack([times, *(np.interp(times, path[:, 0], path[:, i]) for i in (1, 2, 3))], 1)
+        mark, metres, _, sure = grade(CORNERS, size, slower, 100, (140, "set", "near"), "near")
+        assert mark == "+" and sure and abs(metres - expected) < 0.1, (fps, metres, expected)
     path = flight((4, 3, 0.7), (6, 8.5, 2.5), 40)
-    assert grade(CORNERS, size, path, 100, (140, "attack", "far"), "near") == ("/", None)
-    assert grade(CORNERS, size, path[:8], 100, (140, "set", "near"), "near") == (None, None)  # hardly seen
+    assert grade(CORNERS, size, path, 100, (140, "attack", "far"), "near")[:2] == ("/", None)
+    # A guess when hardly seen: from where the ball is at the next touch
+    assert grade(CORNERS, size, path[:5] + path[-3:], 100, (140, "set", "near"), "near")[::3] == ("#", False)
     bounced = path[:20] + [(f, x + 15 * (f - 119), y, s) for f, x, y, s in path[20:]]
-    assert grade(CORNERS, size, bounced, 100, (140, "set", "near"), "near")[0] is None  # a touch was missed
+    mark, *_, sure = grade(CORNERS, size, bounced, 100, (140, "set", "near"), "near")
+    assert mark and not sure  # a touch was missed
 
 
 def test_summary():
-    assert summary(["#", "+", "-", "!", None]) == "5 receptions, 50% positive, 25% perfect (# + - !), 1 unsure"
+    assert summary([("#", True), ("+", False), ("-", True), ("!", True)]) == (
+        "4 receptions, 50% positive, 25% perfect (# +? - !), 1 of them unsure")
     assert summary([]) == "0 receptions"
 
 

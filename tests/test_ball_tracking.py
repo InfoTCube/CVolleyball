@@ -6,7 +6,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "src"))
 import ball_tracking
-from ball_tracking import BallTracker, ball_height, contact, court_position, is_serve, kink_and_turn, order_corners, side_of, stripes, strongest
+from ball_tracking import BallTracker, ball_height, contact, court_position, is_serve, kink_and_turn, order_corners, side_of, stripes, strongest, travel
 from rally import KINDS, Rally
 
 ball_tracking.load_model = lambda path: None  # these checks don't need the model
@@ -99,6 +99,26 @@ def test_kinks():
     assert strongest({10: 30, 11: 40, 14: 9, 15: 20, 16: 5}) == [11, 15]
 
 
+def test_frame_rates():
+    legs = ((0.5, 0, 540), (0.7, 750, 60), (0.9, -300, -900))  # toss, serve, pass: (seconds, px/s, px/s)
+    found = {}
+    for fps in (24, 25, 29.97, 30, 50, 59.94, 60, 120):
+        tracker = BallTracker()
+        tracker.set_fps(fps)
+        for i in range(0, int(2.1 * fps), tracker.step):
+            left, x, y = i / fps, 600, 300
+            for seconds, vx, vy in legs:
+                spent = min(max(left, 0), seconds)
+                x, y, left = x + vx * spent, y + vy * spent, left - spent
+            tracker.frame_count += 1
+            tracker.count_touches({'is_detected': True, 'center': (round(x), round(y)), 'size': (20, 20)})
+        tracker.finish()
+        assert 20 <= fps / tracker.step <= 45
+        found[fps] = [tracker.frame_number(touch["frame"]) / fps for touch in tracker.rally.touches]
+        for real in (0.5, 1.2):
+            assert any(abs(time - real) < 0.07 for time in found[fps]), (fps, found[fps])
+
+
 def test_count_touches():
     tracker = BallTracker()
     x, y, path = 600, 300, []
@@ -117,7 +137,7 @@ def test_count_touches():
 
 
 def rally_of(*touches):
-    """A Rally that knows the order of play; each touch: (frame, kinds it looks like, side seen, ball size, speed down after it)."""
+    """A Rally that knows the order of play; each touch: (frame, kinds it looks like, side seen, ball size, speed down after it, far_server, leaves, arrives)."""
     count = len(KINDS)
     order = np.full((count, count), -4.0)
     for a, b in (("serve", "reception"), ("reception", "set"), ("set", "attack"), ("attack", "bump"), ("attack", "block")):
@@ -127,10 +147,20 @@ def rally_of(*touches):
                    "usual": np.zeros(count), "order": order, "gap_mean": np.full((count, count), 3.4),
                    "gap_spread": np.full((count, count), 0.8)})
     for touch in touches:
-        frame, looks_like, side, size, falling = *touch, *(25, 0)[len(touch) - 3:]
+        frame, looks_like, side, size, falling, far_server, leaves, arrives = *touch, *(25, 0, None, None, None)[len(touch) - 3:]
         features = [0] * 5 + [falling / 20] + [3.0 * (kind in looks_like) for kind in KINDS]
-        rally.add({"frame": frame, "size": size, "features": features, "reach": [(0, side, None)] if side else []})
+        rally.add({"frame": frame, "size": size, "features": features, "reach": [(0, side, None)] if side else [],
+                   "far_server": far_server, "leaves": leaves, "arrives": arrives})
     return [(touch["frame"], kind, team) for touch, kind, team in rally.story()]
+
+
+def test_travel():
+    path = [(i, 100 + 40 * max(i - 20, 0), 100, 40 - max(i - 20, 0)) for i in range(40)]  # held, then hit away from the camera
+    distance, growth = travel(path, 20, 1)
+    assert distance > 10 and growth < 0.7
+    distance, growth = travel(path, 20, -1)
+    assert distance == 0 and growth == 1
+    assert travel(path, 60, 1) is None
 
 
 def test_rally():
@@ -148,6 +178,24 @@ def test_rally():
     unclear = (10, ["serve"], 0, 36), (35, ["reception"], 0, 28), (80, ["set"], 0)
     assert rally_of(*unclear, (110, ["attack"], 0.5, 25, 50))[-1] == (110, "attack", "far")
     assert rally_of(*unclear, (110, ["attack"], 0.5, 25, 10))[-1] == (110, "attack", "near")
+    # an attack at the net looks like a serve, but nobody stands behind the end line
+    assert rally_of((10, ["serve", "attack"], 0, 35, 0, True))[0][1:] == ("serve", "far")
+    assert rally_of((10, ["serve", "attack"], 0, 35, 0, False))[0][1:] != ("serve", "far")
+    # only the first touch after a serve is a reception
+    assert rally_of((35, ["reception"], 1, 36)) == [(35, "bump", "near")]
+    # an unclear touch is only the next serve after a pause
+    for pause, kind in ((120, "attack"), (160, "serve")):
+        assert rally_of(serve, reception, (35 + pause, ["serve", "attack"], 0, 35, 0, True))[-1][1] == kind
+    # no serve flies for three seconds, so the reception was missed; after a longer pause the next serve was, if the ball flew in
+    for flight, arrives, kind in ((30, None, "reception"), (90, None, "bump"), (170, (10, 0.8), "reception"), (170, (3, 0.9), "bump")):
+        assert rally_of(serve, (10 + flight, ["reception"], 1, 36, 0, None, None, arrives))[-1][1] == kind
+    # a player bouncing the ball before the serve
+    assert rally_of((10, ["serve", "bump"], 1, 40, 0, None, (9, 0.6)))[0][1] == "serve"
+    assert rally_of((10, ["serve", "bump"], 1, 40, 0, None, (3, 1.0)))[0][1] != "serve"
+    # a near server, though the ball looks as small as a far one's
+    assert rally_of((10, ["serve"], 1, 25, 0, False))[0][1:] == ("serve", "near")
+    # a long break between rallies doesn't wipe out the ones before it
+    assert [touch[0] for touch in rally_of(serve, reception, (2000, ["serve"], 0), (2025, ["reception", "bump"], 1))] == [10, 35, 2000, 2025]
     # later touches settle an unclear one
     assert rally_of(serve, (35, ["set", "reception"], 1), (80, ["set"], 1))[1][1] == "reception"
 
@@ -201,6 +249,8 @@ if __name__ == "__main__":
     test_stripes()
     test_kinks()
     test_count_touches()
+    test_frame_rates()
+    test_travel()
     test_rally()
     test_order_corners()
     test_ball_height()

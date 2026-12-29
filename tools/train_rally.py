@@ -28,11 +28,11 @@ USUAL_ORDER = {
 
 
 def measure(clip):
-    from ball_tracking import BallTracker, court_file, read_frames
+    from ball_tracking import BallTracker, court_file
     tracker = BallTracker()
     tracker.rally.add = tracker.rally.touches.append  # only collect: the saved settings may be for other features
     tracker.court_corners = json.loads(court_file(clip).read_text())
-    for frame in read_frames(cv2.VideoCapture(str(clip))):
+    for frame in tracker.watch(cv2.VideoCapture(str(clip))):
         tracker.process_frame(frame)
     tracker.finish()
     MEASURED.mkdir(parents=True, exist_ok=True)

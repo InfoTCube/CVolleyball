@@ -5,19 +5,21 @@ The court corners give the camera's position, and with gravity and air resistanc
 flight in metres fits the path in the picture.
 
 The zones are those of the German league's scouting codebook 2026/27 (page 4), which are 1, 2.75
-and 4.5 m around a spot at the net, 3 m from the right sideline.
+and 4.5 m around a spot at the net. The codebook has it 3 m from the right sideline; here it is a little
+nearer the middle, where the passes graded perfect by hand land.
 """
 import cv2
 import numpy as np
 
 COURT = np.array([[0, 0], [9, 0], [9, 18], [0, 18]], dtype=np.float32)  # near-left, near-right, far-right, far-left
-ZONES = (("#", 1), ("+", 2.75), ("!", 4.5), ("-", np.inf))  # perfect, positive, neutral, poor
+SPOT = 3.25  # metres from the right sideline to the setter's spot
+ZONES = (1, 2.75, 4.5)  # metres from there that are still perfect, positive and neutral; the rest is poor
 POSITIVE = ("#", "+")
 # Usual height of a set and its spread, in metres
 # ponytail: matched by eye to 5 setters on the far side; finding their feet before the jump would replace the guess
 NEAR_SET, FAR_SET = (2.5, 0.25), (2.8, 0.15)
 LOW = 2.05  # metres; a pass this low at the setter is neutral at best, as it was in every hand-graded one
-FPS = 30  # ponytail: like every limit in ball_tracking.py; pass the real rate to support others
+FPS = 30  # what a "frame" of time means everywhere, whatever the frame rate of the video
 DRAG = 0.01  # 1/m, slows the ball by this times its speed squared; fits passes from receivers with visible feet best
 STRAY = 9  # px; detections further than this from the flight are not the ball
 FITTING, FEWEST = 0.6, 12  # share and number of detections that must fit, or the grade is unsure
@@ -62,7 +64,13 @@ def fly(starts, frames):
 
 def fit_flight(matrix, points, frames, near, set_height, receiver=None, over=False):
     """Flight that fits the ball's path [(frames since the reception, x, y)] best: (path in metres, errors in px)."""
-    when, seen = points[:, 0].astype(int), points[:, 1:3]
+    when, seen = points[:, 0], points[:, 1:3]
+    before = np.minimum(when.astype(int), frames - 1)
+    part = (when - before)[:, None]
+
+    def at_points(path):  # the ball may be seen between two frames of 1/30 s
+        return path[..., before, :] * (1 - part) + path[..., before + 1, :] * part
+
     usual, spread = set_height or (1.8, 0.8)
     if over:
         net, net_spread = 0, 0.5
@@ -73,7 +81,7 @@ def fit_flight(matrix, points, frames, near, set_height, receiver=None, over=Fal
 
     def misses(starts, stray):
         path = fly(starts, frames)
-        error = ((to_pixels(matrix, path[:, when]) - seen) ** 2).sum(-1)
+        error = ((to_pixels(matrix, at_points(path)) - seen) ** 2).sum(-1)
         from_net = (9 - path[..., 1]) if near else (path[..., 1] - 9)
         # Loosely, what any pass looks like. It matters when the ball was hardly seen
         where = [(from_net[:, 0] - 6) / 2.5] if receiver is None else list((path[:, 0, :2] - receiver).T / 0.5)
@@ -100,50 +108,63 @@ def fit_flight(matrix, points, frames, near, set_height, receiver=None, over=Fal
                 if damping > 1e6:
                     break
     path = fly(start[None], frames)[0]
-    return path, np.linalg.norm(to_pixels(matrix, path[when]) - seen, axis=1)
+    return path, np.linalg.norm(to_pixels(matrix, at_points(path)) - seen, axis=1)
 
 
-def grade(corners, frame_size, path, reception, following, side, receiver=None):
-    """(grade or None if unsure, metres from the setter's spot or None).
+def at_height(matrix, pixel, height):
+    """[(x, y, height)] in court metres of the point at that height seen at this pixel."""
+    across = matrix[:2] - np.outer(pixel, matrix[2])
+    x, y = np.linalg.solve(across[:, :2], -across[:, 2] * height - across[:, 3])
+    return np.array([[x, y, height]])
+
+
+def grade(corners, frame_size, path, reception, following, side, receiver=None, spot=SPOT, zones=ZONES):
+    """(grade, metres from the setter's spot or None, [(x, y, height), ...] of the ball, whether that is sure).
+
+    When the ball was hardly seen the grade is the best guess: right about positive or not in 10 of 11 graded by hand.
+    None only if the court corners make no sense.
 
     path: [(frame, x, y, ...)] of the ball. following: (frame, type, team) of the next touch.
-    receiver: where their feet are, in court metres, if known.
+    receiver: where their feet are, in court metres, if known. spot, zones: see SPOT and ZONES.
     """
     frame, kind, team = following
     points = np.array([(p[0] - reception, p[1], p[2]) for p in path if reception + 2 <= p[0] <= frame - 2], float)
     matrix = camera_matrix(corners, *frame_size)
-    if matrix is None or len(points) < FEWEST:
-        return None, None
+    if matrix is None:
+        return None, None, None, False
     near = side == "near"
     height = None if kind != "set" else NEAR_SET if near else FAR_SET
-    for feet in [None] if receiver is None else [receiver, None]:  # they may be someone else's
+    sure = False
+    if len(points) < FEWEST:  # where the ball is at the next touch, if that is at the usual height
+        _, *pixel = min(path, key=lambda p: abs(p[0] - frame))[:3]
+        flight = at_height(matrix, pixel, height[0] if height else 1)
+    for feet in [] if len(points) < FEWEST else [None] if receiver is None else [receiver, None]:  # they may be someone else's
         flight, errors = fit_flight(matrix, points, frame - reception, near, height, feet,
                                     over=bool(team) and team != side)
         fitting = (errors < STRAY).sum()
-        if fitting >= max(FEWEST, FITTING * len(points)):
-            break
-    else:
-        return None, None  # the ball was lost, or a touch in between was missed
+        sure = bool(fitting >= max(FEWEST, FITTING * len(points)))
+        if sure:
+            break  # otherwise the ball was lost, or a touch in between was missed
     x, y, _ = flight[-1]
     from_net = 9 - y if near else y - 9
     if kind == "floor":
-        return ("=" if from_net > 0 else "/"), None
-    if team != side:
-        return ("/" if team else None), None  # over the net
-    if from_net < -1:
-        return None, None
-    metres = float(np.hypot(x - (6 if near else 3), max(from_net, 0)))
-    mark = next(name for name, limit in ZONES if metres <= limit)
+        return ("=" if from_net > 0 else "/"), None, flight, sure
+    if team and team != side:
+        return "/", None, flight, sure
+    sure = bool(sure and team and from_net >= -1)
+    metres = float(np.hypot(x - (9 - spot if near else spot), max(from_net, 0)))
+    mark = "#+!-"[sum(metres > limit for limit in zones)]
     if kind == "set" and flight[-1][2] < LOW and mark in POSITIVE:
         mark = "!"
-    return mark, metres
+    return mark, metres, flight, sure
 
 
 def summary(grades):
-    """One line for a team's grades; None is unsure and counts only as such."""
-    known = [g for g in grades if g]
+    """One line for a team's [(grade, whether that is sure), ...]."""
+    known = [g for g, _ in grades if g]
+    unsure = sum(not sure for _, sure in grades)
     line = f"{len(grades)} receptions"
     if known:
         line += (f", {sum(g in POSITIVE for g in known) / len(known):.0%} positive, "
-                 f"{known.count('#') / len(known):.0%} perfect ({' '.join(known)})")
-    return line + (f", {len(grades) - len(known)} unsure" if len(known) < len(grades) else "")
+                 f"{known.count('#') / len(known):.0%} perfect ({' '.join(g + '?' * (not sure) for g, sure in grades if g)})")
+    return line + (f", {unsure} of them unsure" if unsure else "")

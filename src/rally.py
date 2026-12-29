@@ -21,8 +21,11 @@ SAME_TEAM = {"serve": 0.03, "reception": 0.96, "set": 0.96, "attack": 0.04, "bum
 NEAR_SERVER = 36  # 40 to 57 for a near server, 15 to 32 for a far one
 NEAR_PASS = 28  # receptions and bumps; near and far overlap, so it only counts a little
 TOWARD_CAMERA = 28  # px/frame downwards; an attack leaving faster than this comes from the far side
+# Frames of 1/30 s, whatever the frame rate of the video
 RALLY_BREAK = 110  # frames without a touch after which anything before says little
-FORGET = 400  # frames
+SERVE_PAUSE = 150  # frames; a serve rarely comes sooner after another touch, 100 was the shortest in the marked clips
+SERVE_FLIGHT = 60  # frames; the reception comes 16 to 38 after the serve in the marked clips
+FORGET = 400  # frames after which only the best story so far counts
 START, START_AT_SERVE = -3, -1.5  # a story should start at a serve
 TOUCH_BONUS = 1  # above 0 finds more touches and more false ones
 SETTINGS = Path(__file__).parents[1] / "models" / "rally.json"
@@ -46,6 +49,7 @@ class Rally:
         self.same = same_team_table()
         self.touches = []  # everything added so far
         self.best = []  # for each: score of the best story ending there, by [kind, side]
+        self.value = []  # for each: the highest of those scores
         self.came_from = []  # for each: (touch, kind, side) before it in that story, by [kind, side]
 
     def own_score(self, touch):
@@ -65,17 +69,30 @@ class Rally:
                 nearest = touch["reach"][0][0]
                 score[i] += np.max([1.2 * side * toward_near - 3 * (distance - nearest)
                                     for distance, side, _ in touch["reach"]], axis=0)
+        if touch.get("far_server") is False:  # everyone at the ball stands in the court: an attack, not a serve
+            if touch["reach"] and touch["reach"][0][1] > 0.5:  # or a near serve, with the ball seen too small
+                score[SERVE, 0] = max(score[SERVE, 0], score[SERVE, 1] - 2)
+            score[SERVE, 1] -= 4
+        if touch.get("leaves"):  # a server bouncing or tossing the ball keeps it close
+            distance, growth = touch["leaves"]
+            score[SERVE] -= 4 * np.array([growth > 0.93, distance < 5])
         score[0] = -np.inf
         return score
+
+    @staticmethod
+    def flew_in(touch):
+        """For [near, far]: whether the ball comes from across the net, as every reception marked by hand does."""
+        distance, size_before = touch.get("arrives") or (0, 0)
+        return np.array([distance > 6, size_before > 1.05])
 
     def follow(self, gap):
         """Score of going from [kind before] to [kind] in this many frames."""
         if gap > RALLY_BREAK:
             score = np.full_like(self.order, -3.0)
             score[:, SERVE] = -0.7
-            return score
-        score = self.order - 0.5 * ((np.log(gap) - self.gap_mean) / self.gap_spread) ** 2 - np.log(self.gap_spread / 0.8)
-        if gap < 60:
+        else:
+            score = self.order - 0.5 * ((np.log(gap) - self.gap_mean) / self.gap_spread) ** 2 - np.log(self.gap_spread / 0.8)
+        if gap < SERVE_PAUSE:
             score[:, SERVE] -= 3
         return score
 
@@ -83,15 +100,19 @@ class Rally:
         """Add the next possible touch: {frame, size, features, reach: [(distance, side, box)]}.
 
         reach: people near the ball, nearest first; side goes from 1 (surely near) to -1 (far).
+        leaves, arrives: ball_tracking.travel after and before it; left out if unknown.
+        far_server: whether one of them is behind the far end line; left out if unknown.
         """
         kinds = len(KINDS)
         best = np.full((kinds, 2), float(START))
         best[SERVE] = START_AT_SERVE
         came_from = {}
-        for i, earlier in enumerate(self.touches):
-            gap = touch["frame"] - earlier["frame"]
-            if gap > FORGET:
-                continue
+        recent = [i for i, earlier in enumerate(self.touches) if touch["frame"] - earlier["frame"] <= FORGET]
+        long_ago = range(recent[0] if recent else len(self.touches))
+        if long_ago:  # after a break this long it no longer matters what came last, so one is enough
+            recent.append(max(long_ago, key=self.value.__getitem__))
+        for i in recent:
+            gap = touch["frame"] - self.touches[i]["frame"]
             same = self.same if gap <= RALLY_BREAK else np.full_like(self.same, 0.5)
             team = np.log(np.stack([np.stack([same, 1 - same], -1), np.stack([1 - same, same], -1)], 1))
             total = self.best[i][:, :, None, None] + self.follow(gap)[:, None, :, None] + team  # [before, side, kind, side]
@@ -103,17 +124,28 @@ class Rally:
             best = np.maximum(best, value)
         self.touches.append(touch)
         self.best.append(best + self.own_score(touch))
+        self.value.append(self.best[-1].max())
         self.came_from.append(came_from)
 
     def story(self):
         """[(touch, kind, "near", "far" or None), ...]"""
         if not self.best:
             return []
-        i = max(range(len(self.best)), key=lambda i: self.best[i].max())
+        i = int(np.argmax(self.value))
         step = (i, *divmod(int(self.best[i].argmax()), 2))
         story = []
         while step:
             i, kind, side = step
             story.append((self.touches[i], KINDS[kind], None if KINDS[kind] in NO_TEAM else SIDES[side]))
             step = self.came_from[i].get((kind, side))
-        return story[::-1]
+        story = story[::-1]
+        for i, (touch, kind, team) in enumerate(story):
+            if i and kind in ("reception", "bump"):  # only the first touch after a serve is a reception
+                before, kind_before, _ = story[i - 1]
+                pause = touch["frame"] - before["frame"]
+                served = kind_before == "serve" and pause <= SERVE_FLIGHT
+                unseen_serve = pause >= SERVE_PAUSE and self.flew_in(touch)[SIDES.index(team)]
+                story[i] = (touch, "reception" if served and kind == "reception" or unseen_serve else "bump", team)
+            elif kind == "reception":
+                story[i] = (touch, "bump", team)
+        return story

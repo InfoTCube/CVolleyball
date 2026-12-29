@@ -12,13 +12,15 @@ import cv2
 import numpy as np
 from ultralytics import YOLO
 
+from overlay import Overlay
 from rally import Rally
-from reception import grade, summary
+from reception import FPS, SPOT, ZONES, grade, summary
 
 MODEL_SIZE = (384, 640)  # height, width; 16:9-ish so no compute is wasted on padding
 
 # Possible touches; rally.py decides which are real
-# ponytail: tuned on 1080p/30 fps clips. Scale by fps and resolution before using other formats.
+# "Frames" here are 1/30 s, whatever the frame rate of the video: see BallTracker.set_fps.
+# ponytail: tuned on 1080p clips. Scale by resolution before using other formats.
 TOUCH_WINDOW = 7  # frames looked at on each side of a touch
 TOUCH_POINTS = 3  # ball positions needed on each side
 TOUCH_KINK = 8  # px/frame sudden change of velocity
@@ -35,6 +37,8 @@ SERVE_Y = 450  # px from the top; serves are hit above this, floor bounces are b
 # Who touched it
 REACH = 0.45  # from the ball to a person, as a share of that person's height
 NET = 9  # metres from the near baseline
+LOST = 90  # frames; no pass stays in the air for three seconds, so nobody reached it
+END_LINE = 17.5  # metres; the far end line is at 18, and feet are cut off by a net or a board now and then
 JUMP = 8  # metres; someone jumping at the net can look this much further away than they are
 FAR_COURT = 14  # metres; people beyond this are mostly from the far side, good enough to learn shirts
 SHIRTS_NEEDED = 6  # seen on each side before comparing
@@ -56,8 +60,8 @@ def load_model(path):
     return model
 
 
-def read_frames(cap):
-    """Yield frames decoded in a background thread; releases cap when done."""
+def read_frames(cap, step=1):
+    """Yield every step-th frame, decoded in a background thread; releases cap when done."""
     # ponytail: never drops frames, so a live camera would lag if processing falls behind.
     # Drop the oldest queued frame instead when adding camera input.
     frames, stop = Queue(8), Event()
@@ -68,6 +72,8 @@ def read_frames(cap):
             frames.put(frame if ok else None)
             if not ok:
                 return
+            for _ in range(step - 1):
+                cap.grab()
 
     thread = Thread(target=work, daemon=True)
     thread.start()
@@ -180,6 +186,18 @@ def contact(points, frame):
     return fit[1], fit[1] + fit[3]
 
 
+def travel(path, frame, ahead):
+    """How the ball flies in the half second after a touch (ahead=1) or before it (-1), or None if hardly seen:
+    (how far it gets from the touch, in ball sizes, and its size there compared with at the touch)."""
+    here = [p[1:4] for p in path if abs(p[0] - frame) <= 2]
+    there = [p[1:4] for p in path if 3 < (p[0] - frame) * ahead <= 17]
+    if not here or len(there) < 2:
+        return None
+    x, y, size = np.median(here, axis=0)
+    furthest = max(np.hypot(p[0] - x, p[1] - y) for p in there) / size
+    return float(furthest), float(np.median([p[2] for p in there[::ahead][-3:]]) / size)
+
+
 def is_serve(before, after, size, y):
     """The toss falls almost straight down, then the hit sends the ball away.
 
@@ -268,8 +286,9 @@ class BallTracker:
         self.striped_frames = 0  # frames that looked interlaced
         self.checked_frame = None
         self.frames_seen = 0
-        self.recent = deque(maxlen=60)  # ball positions seen in each of the last frames
-        self.path = deque(maxlen=300)  # (frame, x, y, size) of real detections, for finding touches and grading passes
+        self.recent = deque(maxlen=round(2 * FPS))  # ball positions seen in each of the last frames
+        self.path = deque()  # (time, x, y, size) in the last 10 s of real detections, for finding touches and grading passes
+        self.judged = -TOUCH_WINDOW - 1  # the last moment looked at for a touch
         self.kinks = deque(maxlen=2 * TOUCH_CONTEXT + 1)  # (frame, kink, (velocity before, after))
         self.rally = Rally()
         # The story so far; earlier touches can still change when later ones are seen
@@ -277,12 +296,14 @@ class BallTracker:
         self.contacts = []  # for each touch: (type, player's box or None)
         self.teams = []  # for each touch: "near", "far" or None
         self.serves = []  # the touches that started a rally
-        self.receptions = {}  # frame: (team, its grade as a future of (grade or None, metres or None))
+        self.setter_spot, self.zones = SPOT, ZONES  # what receptions are graded by
+        self.receptions = {}  # frame: (team, a future of what grade gives)
         self.grading = ThreadPoolExecutor(1)  # takes up to a second or two, so off the main loop
         self.graded = {}  # what has been graded already
+        self.story = []  # (frame, type, team) of each touch
         # Shirt colours seen on each side of the net; short, so it follows a change of ends
         self.shirts = {"near": deque(maxlen=100), "far": deque(maxlen=100)}
-        self.frames = deque(maxlen=25)  # (frame number, image); touches are judged 19 frames late
+        self.frames = deque(maxlen=25)  # (time, image); touches are judged 19 frames late, and shown 24 late
         
         # Ball tracking
         self.ball_history = {
@@ -309,10 +330,42 @@ class BallTracker:
         
         # Thresholds
         self.MIN_CONFIDENCE = 0.3
+        self.step, self.tick = 1, 1  # see set_fps
         self.MAX_MISSED_FRAMES = 10  # how many frames without detection before we stop tracking
         self.MAX_OUT_FRAMES = 90  # how long to wait for a ball that left the picture (3 s at 30 fps)
         self.SMOOTHING_FACTOR = 0.3  # for smoothing positions
         
+    def set_fps(self, fps):
+        """Call before the first frame if the video is not 30 fps.
+
+        All times are kept in 1/30 s, so the limits and models/rally.json fit any frame rate. A faster video
+        is read with steps, to about 30 frames a second: more would not be live, and too fine for the limits.
+        """
+        self.step = max(1, round(fps / FPS))
+        self.tick = self.step * FPS / fps  # time between the frames that are used, in 1/30 s
+        if abs(self.tick - 1) < 0.01:  # 29.97
+            self.tick = 1
+        self.recent = deque(maxlen=round(2 * FPS / self.tick))
+        self.frames = deque(maxlen=ceil(24 / self.tick) + 1)
+        self.MAX_MISSED_FRAMES = round(10 / self.tick)
+        self.MAX_OUT_FRAMES = round(90 / self.tick)
+
+    def watch(self, cap, fps=None):
+        """The frames of this video to process, with the frame rate given or the one the file states."""
+        stated = cap.get(cv2.CAP_PROP_FPS)
+        if not fps and not 10 <= stated <= 250:
+            print(f"The file states {stated:.0f} FPS, which can't be right, so 30 is used. Set it with --fps.")
+        self.set_fps(fps or (stated if 10 <= stated <= 250 else FPS))
+        return read_frames(cap, self.step)
+
+    @property
+    def now(self):
+        return (self.frame_count - 1) * self.tick
+
+    def frame_number(self, time):
+        """The frame of the video at this time."""
+        return round(time / self.tick) * self.step
+
     def predict_next_position(self):
         if len(self.ball_history['positions']) < 3:
             return None
@@ -337,38 +390,6 @@ class BallTracker:
         smoothed_y = alpha * current_pos[1] + (1 - alpha) * last_smoothed[1]
         
         return (int(smoothed_x), int(smoothed_y))
-    
-    def calculate_ball_statistics(self):
-        stats = {
-            'speed': 0,
-            'acceleration': 0,
-            'direction': 0,
-            'is_moving': False
-        }
-        
-        if len(self.ball_history['velocities']) > 1:
-            velocities = list(self.ball_history['velocities'])
-            
-            # Instantaneous speed (last)
-            stats['speed'] = velocities[-1] if velocities else 0
-            
-            # Average speed
-            avg_speed = np.mean(velocities) if velocities else 0
-            
-            # Direction (if we have enough positions)
-            if len(self.ball_history['positions']) > 2:
-                positions = list(self.ball_history['positions'])
-                dx = positions[-1][0] - positions[-2][0]
-                dy = positions[-1][1] - positions[-2][1]
-                
-                if dx != 0 or dy != 0:
-                    stats['direction'] = np.arctan2(dy, dx) * 180 / np.pi
-                    stats['is_moving'] = stats['speed'] > 2.0  # threshold in pixels/frame
-            
-            if len(velocities) > 2:
-                stats['acceleration'] = velocities[-1] - velocities[-2]
-        
-        return stats
     
     def search_window(self, width, height):
         """Quarter-ish of the frame to search: around the ball, or the next scan tile if it is lost."""
@@ -422,17 +443,17 @@ class BallTracker:
             return sum(any(np.hypot(*(center - other)) < radius for other in frame) for frame in balls_before)
 
         balls = [(center, b, c, times_seen_here(center, b)) for center, b, c in balls]
-        balls = [ball for ball in balls if ball[3] < HELD_FRAMES]
+        balls = [ball for ball in balls if ball[3] < HELD_FRAMES / self.tick]
         missed = self.ball_history['missed_frames']
         if self.last_center and not self.out_of_frame:
             gap = missed + 1
             last = np.array(self.last_center)
             expected = last + np.array(self.velocity) * gap
-            reach = MAX_SPEED * min(gap, 3)
+            reach = MAX_SPEED * self.tick * min(gap, 3)
             near = []
             for center, bbox, confidence, seen in balls:
                 off = np.hypot(*(center - expected))
-                on_path = off <= 25 * gap
+                on_path = off <= 25 * self.tick * gap
                 # On its path a ball may be faint, or still (the top of an arc). Elsewhere it must
                 # be clear and moving, or it is probably a shoe.
                 if on_path or (confidence >= self.MIN_CONFIDENCE and seen < STILL_FRAMES
@@ -556,180 +577,23 @@ class BallTracker:
         self.ball_history['missed_frames'] = 0
         self.ball_history['predicted_position'] = None
     
-    def draw_tracking_info(self, frame, detection_result):
-        height, width = frame.shape[:2]
-
-        stats_bg = np.zeros((150, 300, 3), dtype=np.uint8)
-        stats_bg[:] = (40, 40, 40)
-
-        stats_x = 10
-        stats_y = 10
-
-        frame[stats_y:stats_y+150, stats_x:stats_x+300] = cv2.addWeighted(
-            frame[stats_y:stats_y+150, stats_x:stats_x+300], 0.7,
-            stats_bg, 0.3, 0
-        )
-        
-        # Retrieve statistics
-        stats = self.calculate_ball_statistics()
-        
-        # Display statistics
-        y_offset = 30
-        line_height = 25
-        
-        # Tracking status
-        status_color = (0, 255, 0) if self.ball_history['is_tracking'] else (0, 0, 255)
-        status_text = "TRACKING" if self.ball_history['is_tracking'] else "NOT TRACKING"
-        if self.out_of_frame:
-            status_color, status_text = (0, 165, 255), f"OUT OF FRAME ({self.out_of_frame})"
-        cv2.putText(frame, f"Status: {status_text}", 
-                   (stats_x + 10, stats_y + y_offset),
-                   cv2.FONT_HERSHEY_SIMPLEX, 0.6, status_color, 2)
-        y_offset += line_height
-        
-        # Statistics only if tracking
-        if self.ball_history['is_tracking']:
-            # Speed
-            cv2.putText(frame, f"Speed: {stats['speed']:.1f} px/frame", 
-                       (stats_x + 10, stats_y + y_offset),
-                       cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
-            y_offset += line_height
-            
-            # Acceleration
-            cv2.putText(frame, f"Acceleration: {stats['acceleration']:.1f}", 
-                       (stats_x + 10, stats_y + y_offset),
-                       cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
-            y_offset += line_height
-            
-            # Direction
-            cv2.putText(frame, f"Direction: {stats['direction']:.0f}°", 
-                       (stats_x + 10, stats_y + y_offset),
-                       cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
-            y_offset += line_height
-            
-            # Confidence
-            if self.ball_history['detection_confidence']:
-                avg_conf = np.mean(list(self.ball_history['detection_confidence'])[-5:])
-                conf_color = (0, 255, 0) if avg_conf > 0.5 else (0, 165, 255) if avg_conf > 0.3 else (0, 0, 255)
-                cv2.putText(frame, f"Confidence: {avg_conf:.2f}", 
-                           (stats_x + 10, stats_y + y_offset),
-                           cv2.FONT_HERSHEY_SIMPLEX, 0.5, conf_color, 1)
-                y_offset += line_height
-            
-            # Missed frames
-            missed_color = (0, 165, 255) if self.ball_history['missed_frames'] > 0 else (0, 255, 0)
-            cv2.putText(frame, f"Missed frames: {self.ball_history['missed_frames']}/{self.MAX_MISSED_FRAMES}", 
-                       (stats_x + 10, stats_y + y_offset),
-                       cv2.FONT_HERSHEY_SIMPLEX, 0.5, missed_color, 1)
-            y_offset += line_height
-        
-        if self.court_corners:
-            cv2.polylines(frame, [np.int32(self.court_corners)], True, (255, 255, 0), 2)
-
-        # Draw detection/bbox if it exists
-        if detection_result['is_detected']:
-            bbox = detection_result['bbox']
-            center = detection_result['center']
-            confidence = detection_result['confidence']
-            
-            # Draw bbox
-            cv2.rectangle(frame, (bbox[0], bbox[1]), (bbox[2], bbox[3]), 
-                         self.ball_history['color'], 2)
-            
-            # Draw center
-            cv2.circle(frame, center, 5, self.ball_history['color'], -1)
-            cv2.circle(frame, center, 8, (255, 255, 255), 2)
-            
-            # Label with confidence
-            cv2.putText(frame, f"Ball: {confidence:.2f}", 
-                       (bbox[0], bbox[1] - 10),
-                       cv2.FONT_HERSHEY_SIMPLEX, 0.6, self.ball_history['color'], 2)
-        
-        # Draw predicted position if it exists
-        if self.ball_history['predicted_position']:
-            pred_pos = self.ball_history['predicted_position']
-            cv2.circle(frame, pred_pos, 10, (0, 165, 255), 2)
-            cv2.putText(frame, "PREDICTED", 
-                       (pred_pos[0] - 40, pred_pos[1] - 15),
-                       cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 165, 255), 1)
-        
-        # Draw trajectory
-        if len(self.ball_history['trajectory']) > 1:
-            trajectory = list(self.ball_history['trajectory'])
-            
-            # Draw trajectory line
-            for i in range(1, len(trajectory)):
-                # Transparency based on the "age" of the point
-                alpha = i / len(trajectory)
-                color = (
-                    int(self.ball_history['color'][0] * alpha),
-                    int(self.ball_history['color'][1] * alpha),
-                    int(self.ball_history['color'][2] * alpha)
-                )
-                
-                thickness = max(1, int(3 * alpha))
-                cv2.line(frame, trajectory[i-1], trajectory[i], 
-                        color, thickness, cv2.LINE_AA)
-            
-            # Draw points on the trajectory every few steps
-            for i in range(0, len(trajectory), 5):
-                if i < len(trajectory):
-                    point = trajectory[i]
-                    cv2.circle(frame, point, 2, (255, 255, 255), -1)
-        
-        if self.touches and self.frame_count - self.touches[-1] < 45:
-            kind, player = self.contacts[-1]
-            cv2.putText(frame, f"Last touch: {kind} {self.teams[-1] or ''}", (20, 200), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 255), 2)
-            if player:
-                cv2.rectangle(frame, tuple(player[:2]), tuple(player[2:]), (0, 0, 255), 2)
-
-        if self.receptions:
-            frame_number, (team, result) = max(self.receptions.items())
-            if self.frame_count - frame_number < 150 and result.done():
-                mark, metres = result.result()
-                cv2.putText(frame, f"Reception {team}: {mark or 'unsure'}" + (f" {metres:.1f} m" if metres is not None else ""),
-                            (20, 240), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 255), 2)
-
-        global_stats = [
-            f"Frame: {self.frame_count}",
-            f"Detections: {self.total_detections}",
-            f"Missed: {self.total_missed}",
-            f"Rally {len(self.serves)}: {sum(t >= self.serves[-1] for t in self.touches) if self.serves else 0} touches",
-            f"Detection rate: {self.total_detections/max(1, self.frame_count - self.total_out)*100:.1f}%"
-        ]
-        
-        y_offset_bottom = height - 125
-        for stat in global_stats:
-            cv2.putText(frame, stat, (width - 250, y_offset_bottom),
-                       cv2.FONT_HERSHEY_SIMPLEX, 0.5, (200, 200, 200), 1)
-            y_offset_bottom += 20
-        
-        legend = [
-            ("Ball detection", self.ball_history['color']),
-            ("Predicted position", (0, 165, 255)),
-            ("Trajectory", (0, 200, 0))
-        ]
-        
-        y_offset_legend = height - 180
-        for text, color in legend:
-            cv2.putText(frame, text, (width - 250, y_offset_legend),
-                       cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1)
-            y_offset_legend += 20
-        
-        return frame
-    
     def count_touches(self, detection_result):
         """Look for a possible touch once enough frames have passed to be sure (about 0.6 s)."""
-        now = self.frame_count - 1
+        now = self.now
         if detection_result['is_detected']:
             self.path.append((now, *detection_result['center'], max(detection_result['size'])))
         while self.path and self.path[0][0] < now - 300:
             self.path.popleft()
-        velocities = contact(self.path, now - TOUCH_WINDOW)
+        while self.judged + 1 + TOUCH_WINDOW <= now + 1e-6:
+            self.judged += 1
+            self.look_for_touch(self.judged)
+
+    def look_for_touch(self, time):
+        velocities = contact(self.path, time)
         kink, turn = kink_and_turn(*velocities) if velocities else (0, 0)
         if turn < TOUCH_ANGLE:
             kink = 0
-        self.kinks.append((now - TOUCH_WINDOW, kink, velocities))
+        self.kinks.append((time, kink, velocities))
         if len(self.kinks) < self.kinks.maxlen:
             return
         frame, _, velocities = self.kinks[TOUCH_CONTEXT]
@@ -748,16 +612,21 @@ class BallTracker:
             reach = touch["reach"] if team else []
             player = min(reach, key=lambda person: 3 * person[0] - 1.2 * person[1] * toward, default=None)
             self.contacts.append((kind, player[2] if player else None))
-        self.grade_receptions([(touch["frame"], kind, team) for touch, kind, team in story],
-                              [player for _, player in self.contacts])
+        self.story = [(touch["frame"], kind, team) for touch, kind, team in story]
+        self.grade_receptions()
 
-    def grade_receptions(self, story, players):
+    def grade_receptions(self):
         """Grade each reception by where the next touch is; again if the story has changed."""
         self.receptions = {}
         if not self.court_corners:
             return
-        for (frame, kind, team), following, player in zip(story, story[1:], players):
-            if kind != "reception" or not team or following[1] == "serve":
+        for (frame, kind, team), following, (_, player) in zip(self.story, [*self.story[1:], None], self.contacts):
+            if kind != "reception" or not team:
+                continue
+            if (following[0] if following else self.now) - frame >= LOST or following and following[1] == "serve":
+                self.receptions[frame] = team, self.grading.submit(lambda: ("=", None, None, False))
+                continue
+            if not following:
                 continue
             receiver = None
             if player and team == "near":  # on the far side the net and other players hide the feet
@@ -767,13 +636,14 @@ class BallTracker:
             key = frame, team, following, receiver
             if key not in self.graded:
                 self.graded[key] = self.grading.submit(
-                    grade, self.court_corners, self.frame_size, list(self.path), frame, following, team, receiver)
+                    grade, self.court_corners, self.frame_size, list(self.path), frame, following, team, receiver,
+                    self.setter_spot, self.zones)
             self.receptions[frame] = team, self.graded[key]
 
     def finish(self):
         """Judge the last touches; call when the video ends."""
         frames = self.frame_count
-        for _ in range(TOUCH_WINDOW + TOUCH_CONTEXT):
+        for _ in range(ceil((TOUCH_WINDOW + TOUCH_CONTEXT) / self.tick)):
             self.frame_count += 1
             self.count_touches({'is_detected': False})
         self.frame_count = frames
@@ -790,13 +660,18 @@ class BallTracker:
             floor_x, floor_y = court_position(self.court_corners, (x, y))
             inside = -3 < floor_x < 12 and -4 < floor_y < 22
         player = (nearest[0], (y - nearest[2][1]) / max(nearest[2][3] - nearest[2][1], 1)) if nearest else None
-        return {"frame": frame, "size": size, "features": touch_features(before, after, y, size, player, inside, *height_signs),
-                "reach": [person for person in people if person[0] < REACH]}
+        reach = [person for person in people if person[0] < REACH]
+        touch = {"frame": frame, "size": size, "features": touch_features(before, after, y, size, player, inside, *height_signs),
+                "reach": reach, "leaves": travel(self.path, frame, 1), "arrives": travel(self.path, frame, -1)}
+        if self.court_corners and reach:  # a near server jumps too close to the camera to tell
+            touch["far_server"] = any(court_position(self.court_corners, ((box[0] + box[2]) / 2, box[3]))[1] > END_LINE
+                                      for _, _, box in reach)
+        return touch
 
     def people_around(self, number, x, y):
         """[(distance to the ball in body heights, side_of, box), ...], nearest first."""
-        image = dict(self.frames).get(number)
-        if image is None:
+        time, image = min(self.frames, key=lambda frame: abs(frame[0] - number), default=(0, None))
+        if image is None or abs(time - number) > self.tick:
             return []
         height, width = image.shape[:2]
         w, h = min(800, width), min(480, height)
@@ -828,13 +703,25 @@ class BallTracker:
         
         detection_result = self.detect_ball_in_frame(frame)
         self.update_tracking(detection_result)
-        self.frames.append((self.frame_count - 1, frame))
+        self.frames.append((self.now, frame))
         self.count_touches(detection_result)
-        processed_frame = self.draw_tracking_info(frame.copy(), detection_result)
-        
-        return processed_frame
+        last, kind, _ = self.story[-1] if self.story else (0, None, None)
+        if kind == "reception" and self.now - last >= LOST and last not in self.receptions:
+            self.grade_receptions()
+
+    def pictures(self, frames):
+        """Track the ball in these frames and draw on them; each comes 0.8 s late, when its touches are known."""
+        overlay = Overlay(self)
+        for frame in frames:
+            self.process_frame(frame)
+            if len(self.frames) == self.frames.maxlen:
+                number, image = self.frames.popleft()  # not looked at any more, so it can be drawn on
+                yield overlay.draw(image, number)
+        self.finish()
+        for number, image in self.frames:
+            yield overlay.draw(image, number)
     
-    def run_tracking(self, video_path, output_path=None, show=True, pick_corners=False):
+    def run_tracking(self, video_path, output_path=None, show=True, pick_corners=False, fps=None):
         """Uruchom śledzenie piłki na wideo"""
         # 2 decoder threads: the default takes cores away from the model
         cap = cv2.VideoCapture(video_path, cv2.CAP_FFMPEG, [cv2.CAP_PROP_N_THREADS, 2])
@@ -844,14 +731,13 @@ class BallTracker:
             return
         
         # Get video parameters
-        fps = cap.get(cv2.CAP_PROP_FPS)
         width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
         total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
         
         print(f"=== BALL TRACKING ===")
         print(f"Video: {video_path}")
-        print(f"Size: {width}x{height}, FPS: {fps:.1f}, Frames: {total_frames}")
+        print(f"Size: {width}x{height}, FPS: {fps or cap.get(cv2.CAP_PROP_FPS):.1f}, Frames: {total_frames}")
         print(f"Ball model: {self.ball_model.__class__.__name__}")
         print("Keys:")
         print("  'q' - quit")
@@ -868,30 +754,43 @@ class BallTracker:
         if court_file(video_path).exists():
             self.court_corners = json.loads(court_file(video_path).read_text())
 
+        frames = self.watch(cap, fps)
+        shown_fps = FPS / self.tick
+        if self.step > 1:
+            print(f"Using 1 of every {self.step} frames, {shown_fps:.1f} per second")
+
         if output_path:
             writer = ThreadPoolExecutor(1)  # encoding is slow, keep it off the main loop
             fourcc = cv2.VideoWriter_fourcc(*'mp4v')
-            out = cv2.VideoWriter(output_path, fourcc, fps, (width, height))
+            out = cv2.VideoWriter(output_path, fourcc, shown_fps, (width, height))
         
         paused = False
-        frames = read_frames(cap)
+        pictures = self.pictures(frames)
+        tracking = ThreadPoolExecutor(1)  # works on the next picture while this one is shown
+        upcoming = tracking.submit(next, pictures, None)
         paused_time = 0
+        due = 0  # when to show the next picture, so a fast computer doesn't play the video too fast
+        shrink = min(1, 1280 / width, 720 / height)  # fits a laptop screen
+        if show:
+            cv2.namedWindow("Ball Tracking", cv2.WINDOW_AUTOSIZE)
+            cv2.moveWindow("Ball Tracking", 20, 10)
         start = time.perf_counter()
         
         while True:
             if not paused:
-                frame = next(frames, None)
-                if frame is None:
-                    self.finish()
+                processed_frame = upcoming.result()
+                if processed_frame is None:
                     break
-
-                processed_frame = self.process_frame(frame)
+                upcoming = tracking.submit(next, pictures, None)
 
                 if output_path:
                     writer.submit(out.write, processed_frame)
                 
                 if show:
-                    cv2.imshow("Ball Tracking - Advanced", processed_frame)
+                    time.sleep(max(0, due - time.perf_counter()))
+                    due = max(due, time.perf_counter() - 1) + 1 / shown_fps  # up to a second late can be caught up
+                    # Letting the window shrink the picture takes twice as long
+                    cv2.imshow("Ball Tracking", cv2.resize(processed_frame, None, fx=shrink, fy=shrink))
             
             if not show:
                 continue
@@ -902,6 +801,8 @@ class BallTracker:
             if paused:
                 paused_time += time.perf_counter() - waited
             
+            if key in map(ord, "qr+-"):
+                upcoming.exception()  # wait: these change what the tracker is working with
             if key == ord('q'):
                 break
             elif key == ord('p'):
@@ -936,12 +837,12 @@ class BallTracker:
         print(f"Ball detections: {self.total_detections}")
         print(f"Missed detections: {self.total_missed}")
         print(f"Out of frame: {self.total_out}")
-        print(f"Touches and bounces: {len(self.touches)} at frames {self.touches}")
+        print(f"Touches and bounces: {len(self.touches)} at frames {[self.frame_number(t) for t in self.touches]}")
         for number, (kind, _), team in zip(self.touches, self.contacts, self.teams):
-            print(f"  frame {number}: {kind}" + (f" ({team} team)" if team else ""))
-        print(f"Rallies: {len(self.serves)}, starting at frames {self.serves}")
+            print(f"  frame {self.frame_number(number)}: {kind}" + (f" ({team} team)" if team else ""))
+        print(f"Rallies: {len(self.serves)}, starting at frames {[self.frame_number(t) for t in self.serves]}")
         for side in ("near", "far"):
-            print(f"Receptions, {side} side: {summary([r.result()[0] for team, r in self.receptions.values() if team == side])}")
+            print(f"Receptions, {side} side: {summary([r.result()[::3] for team, r in self.receptions.values() if team == side])}")
         print(f"Detection rate: {self.total_detections/max(1, self.frame_count - self.total_out)*100:.1f}%")
         
         if self.ball_history['velocities']:
@@ -959,7 +860,20 @@ if __name__ == "__main__":
     parser.add_argument("-o", "--output", help="save the annotated video here")
     parser.add_argument("--court", action="store_true", help="click the 4 court corners first")
     parser.add_argument("--no-show", action="store_true", help="run without a window")
+    parser.add_argument("--setter", type=float, default=SPOT, metavar="M",
+                        help="metres from the right sideline to the setter's spot (default: %(default)s)")
+    parser.add_argument("--zones", type=float, nargs=3, default=ZONES, metavar=("PERFECT", "POSITIVE", "NEUTRAL"),
+                        help="how far from that spot, in metres, a pass still gets each grade (default: 1 2.75 4.5)")
+    parser.add_argument("--fps", type=float, help="frame rate of the video, if the file states a wrong one")
     args = parser.parse_args()
+    if args.fps is not None and not 10 <= args.fps <= 250:
+        parser.error("--fps must be between 10 and 250")
+    if not 0 <= args.setter <= 9:
+        parser.error("--setter must be between 0 and 9, the width of the court")
+    if not 0 < args.zones[0] < args.zones[1] < args.zones[2]:
+        parser.error("--zones must grow, for example: --zones 1 2.75 4.5")
 
-    BallTracker().run_tracking(args.video, args.output, show=not args.no_show,
-                               pick_corners=args.court)
+    tracker = BallTracker()
+    tracker.setter_spot, tracker.zones = args.setter, args.zones
+    tracker.run_tracking(args.video, args.output, show=not args.no_show,
+                         pick_corners=args.court, fps=args.fps)

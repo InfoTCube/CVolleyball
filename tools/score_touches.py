@@ -8,7 +8,7 @@ import cv2
 
 ROOT = Path(__file__).parents[1]
 sys.path.insert(0, str(ROOT / "src"))
-from ball_tracking import BallTracker, court_file, read_frames
+from ball_tracking import BallTracker, court_file
 from label import load_touches
 from reception import POSITIVE
 
@@ -41,13 +41,13 @@ def match(real, counted):
 if __name__ == "__main__":
     clips = [Path(p) for p in sys.argv[1:]] or marked_clips()
     found = total = false = right = typed = same_side = sided = 0
-    graded = []  # (your grade, the program's)
+    graded = []  # (your grade, the program's, whether it was sure)
     for clip in clips:
         real = load_touches(clip.with_suffix(".touches.json"))
         tracker = BallTracker()
         if court_file(clip).exists():
             tracker.court_corners = json.loads(court_file(clip).read_text())
-        for frame in read_frames(cv2.VideoCapture(str(clip))):
+        for frame in tracker.watch(cv2.VideoCapture(str(clip))):
             tracker.process_frame(frame)
         tracker.finish()
         pairs = match(real, tracker.touches)
@@ -72,11 +72,11 @@ if __name__ == "__main__":
         for a, (kind, _) in sorted(real.items()):
             if kind == "reception":
                 team, result = tracker.receptions.get(pairs.get(a), (None, None))
-                mark, metres = result.result() if result else ("not found", None)
-                print(f"  reception {a}: {mark or 'unsure'}" + (f" {metres:.1f} m" if metres is not None else "")
+                mark, metres, _, sure = result.result() if result else ("not found", None, None, True)
+                print(f"  reception {a}: {mark}" + "?" * (not sure) + (f" {metres:.1f} m" if metres is not None else "")
                       + (f", yours {yours[str(a)]}" if str(a) in yours else ""))
                 if str(a) in yours:
-                    graded.append((yours[str(a)], mark))
+                    graded.append((yours[str(a)], mark, sure))
         found, total, false = found + len(pairs), total + len(real), false + len(extra)
     print(f"TOTAL: found {found} of {total}, {false} false alarms")
     if typed:
@@ -84,7 +84,7 @@ if __name__ == "__main__":
     if sided:
         print(f"SIDES: {same_side} of {sided} found touches on the right side")
     if graded:
-        known = [(a, b) for a, b in graded if b and b in GRADES]
-        print(f"GRADES: {sum(a == b for a, b in known)} of {len(known)} the same as yours, "
-              f"{sum((a in POSITIVE) == (b in POSITIVE) for a, b in known)} agree on positive or not, "
-              f"{len(graded) - len(known)} not graded")
+        for name, wanted in ("GRADES", True), ("UNSURE", False):
+            known = [(a, b) for a, b, sure in graded if b in GRADES and sure == wanted]
+            print(f"{name}: {sum(a == b for a, b in known)} of {len(known)} the same as yours, "
+                  f"{sum((a in POSITIVE) == (b in POSITIVE) for a, b in known)} agree on positive or not")
