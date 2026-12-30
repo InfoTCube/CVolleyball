@@ -33,3 +33,6 @@ venv/
 # Generated from the .pt models
 *_openvino_model/
 models/yolo11n*.onnx
+
+# Results
+*.players.csv

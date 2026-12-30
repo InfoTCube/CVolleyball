@@ -5,7 +5,7 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "src"))
-from reception import COURT, camera_matrix, fly, grade, summary, to_pixels
+from reception import COURT, camera_matrix, fly, grade, per_player, summary, to_pixels
 
 CORNERS = [(148, 997), (1743, 1001), (1243, 460), (540, 449)]  # tests/ex1.png
 
@@ -57,6 +57,14 @@ def test_grade():
     assert mark and not sure  # a touch was missed
 
 
+def test_per_player():
+    rows = per_player([("far", None, "", "#", True), ("near", 7, "Nowak", "#", True), ("near", 9, "", "-", True),
+                       ("near", 7, "Nowak", "=", False), ("near", None, "", None, False)])
+    assert [(r["side"], r["number"], r["receptions"]) for r in rows] == [
+        ("near", 7, 2), ("near", 9, 1), ("near", "unknown", 1), ("far", "unknown", 1)]
+    assert (rows[0]["positive"], rows[0]["="], rows[0]["unsure"], rows[2]["positive"]) == ("50%", 1, 1, "")
+
+
 def test_summary():
     assert summary([("#", True), ("+", False), ("-", True), ("!", True)]) == (
         "4 receptions, 50% positive, 25% perfect (# +? - !), 1 of them unsure")
@@ -67,4 +75,5 @@ if __name__ == "__main__":
     test_camera()
     test_grade()
     test_summary()
+    test_per_player()
     print("ok")

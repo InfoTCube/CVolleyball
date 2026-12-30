@@ -1,4 +1,5 @@
 import argparse
+import csv
 import json
 import time
 from collections import deque
@@ -17,8 +18,8 @@ from ultralytics import YOLO
 from models import HELPER_FRAMES, MODEL_SIZE, load_helper, load_model, onnxruntime
 from overlay import Overlay
 from rally import Rally
-from reception import FPS, SPOT, ZONES, grade, summary
-from shirts import UPPER, NumberReader
+from reception import FPS, SPOT, ZONES, grade, per_player, summary
+from shirts import UPPER, Follower, NumberReader
 
 # Possible touches; rally.py decides which are real
 # "Frames" here are 1/30 s, whatever the frame rate of the video: see BallTracker.set_fps.
@@ -34,7 +35,8 @@ HIDDEN_KINK = 35  # px/frame, sudden change of velocity while it was hidden
 MAX_SPEED = 110  # px/frame; anything faster is the tracker switching to another ball
 LOW_CONFIDENCE = 0.1  # enough for a detection right where the ball should be
 DELAY = 32  # frames between reading a picture and showing it; enough to find who received
-FOLLOW = range(-12, 19, 3)  # frames from a reception in which its player is followed, to read the number
+FOLLOW = 90  # frames after a reception in which its player is followed, to read the number
+KEPT = 4, 13  # every 4th picture is kept, 13 of them: from 1 s before a touch, which is judged 19 frames late
 LOOKS = range(-8, 9, 2)  # frames from a reception to look for its player
 WINDOW = "CVolleyball"
 LOGO = Path(__file__).parents[1] / "CVolleyball.jpeg"
@@ -52,6 +54,7 @@ SERVE_Y = 450  # px from the top; serves are hit above this, floor bounces are b
 # Who touched it
 REACH = 0.45  # from the ball to a person, as a share of that person's height
 NET = 9  # metres from the near baseline
+AT_NET = 6  # metres; whoever stands closer to the net than this is rarely the receiver
 PASS = 45  # frames; about how long a pass takes, for when the video ends before the next touch
 LOST = 90  # frames; no pass stays in the air for three seconds, so nobody reached it
 END_LINE = 17.5  # metres; the far end line is at 18, and feet are cut off by a net or a board now and then
@@ -253,6 +256,23 @@ def stopped_or_bounced(before, after, size):
             bool(0.5 < kept < 1 and before[1] > 0.4 * size and after[1] < -0.4 * size))
 
 
+def bounced_straight(path, frame, before, after, size):
+    """Whether the ball came down, went up on the same line and was at its top within 20 frames, as after a floor bounce.
+
+    A pass flies higher, so it takes longer, and arms nearly always turn the ball.
+    """
+    if before[1] < 0.5 * size or abs(after[0] - before[0]) > 0.2 * size:
+        return False
+    points = np.array([(p[0] - frame, p[2]) for p in path if frame < p[0] <= frame + 19])
+    if len(points) < 6:
+        return False
+    weight = np.ones(len(points))
+    for _ in range(4):  # so a few wrong detections don't matter
+        curve = np.polyfit(*points.T, 2, w=weight)
+        weight = 1 / np.maximum(np.abs(np.polyval(curve, points[:, 0]) - points[:, 1]), 3)
+    return bool(curve[0] > 0.05 and 12 <= -curve[1] / (2 * curve[0]) <= 20)
+
+
 def travel(path, frame, ahead):
     """How the ball flies in the half second after a touch (ahead=1) or before it (-1), or None if hardly seen:
     (how far it gets from the touch, in ball sizes, and its size there compared with at the touch)."""
@@ -343,7 +363,8 @@ def find_receiver(corners, sightings, x, y, team):
                 continue  # on the other side, or just a part of the player in front
             height = max(bottom - top, 110)  # often only the upper body is seen
             distance = np.hypot(max(left - x, 0, x - right), max(top - y, 0, y - bottom) / 2) / height
-            seen.append((confidence * np.exp(-(distance / 0.35) ** 2) * (1 - 0.04 * abs(away)), box))
+            front_row = 0.6 if team == "near" and v > AT_NET else 1
+            seen.append((front_row * confidence * np.exp(-(distance / 0.35) ** 2) * (1 - 0.04 * abs(away)), box))
     for score, box in sorted(seen, key=lambda one: -one[0]):
         for place in places:
             best = place[0][1]
@@ -414,7 +435,8 @@ class BallTracker:
         self.grading = ThreadPoolExecutor(1)  # takes up to a second or two, so off the main loop
         self.graded = {}  # what has been graded already
         self.receivers = {}  # (frame, team) of a reception: a future of the player's box or None
-        self.numbers = {}  # the same: a future of the number on their shirt or None
+        self.numbers = {}  # the same: a Follower, whose number is None until it is clear
+        self.kept = deque(maxlen=KEPT[1])  # (time, copy of the image), as the others are drawn on
         self.names = {}  # {"near": {"9": "Ngapeth", ...}, "far": {...}}, if known
         self.number_reader = NumberReader() if onnxruntime else None
         self.looking = ThreadPoolExecutor(1)
@@ -781,10 +803,7 @@ class BallTracker:
                     crops.append((time - frame, crop.copy(), corner))  # the picture itself will be drawn on
             self.receivers[frame, team] = receiver = self.looking.submit(self.look_again, crops, x, y, team)
             if team == "near" and self.number_reader:  # on the far side the net and blockers are in front of it
-                wide = [(time - frame, *self.crop_around(image, x, y, 1100, 700)) for time, image in self.frames
-                        if any(abs(time - frame - look) <= self.tick / 2 for look in FOLLOW)]
-                wide = [(away, crop.copy(), corner) for away, crop, corner in wide]
-                self.numbers[frame, team] = self.looking.submit(self.read_number, receiver, wide)
+                self.numbers[frame, team] = Follower(self.number_reader, receiver)
 
     def look_again(self, crops, x, y, team):
         sightings = []
@@ -794,26 +813,50 @@ class BallTracker:
                                      for (a, b, c, d), confidence in zip(found.xyxy.tolist(), found.conf)]))
         return find_receiver(self.court_corners, sightings, x, y, team)
 
-    def read_number(self, receiver, crops):
-        """The number of the player in this box at the touch, followed through the pictures before and after it."""
-        box = receiver.result()
+    def follow_receivers(self):
+        """Read the shirts of the last receivers in each new picture, until it is clear enough or they are lost."""
+        for (frame, team), follower in self.numbers.items():
+            for time, image in self.kept:
+                if follower.seen < time <= frame + FOLLOW:
+                    follower.seen = time
+                    self.looking.submit(self.follow, follower, time - frame, image)
+
+    def follow(self, follower, away, image):
+        if follower.start is None:
+            follower.start = follower.receiver.result() or ()
+        if not follower.start:
+            return
+        # Pictures from before the touch come oldest first, but have to be followed back from it
+        if away <= 0:
+            follower.before.append((away, image))
+            return
+        for earlier, picture in reversed(follower.before):
+            self.follow_to(follower, False, picture)
+        follower.before = []
+        self.follow_to(follower, True, image)
+
+    def follow_to(self, follower, later, image):
+        box = follower.last(later)
         if not box:
-            return None
-        shirts = []
-        for later in (False, True):
-            left, top, right, bottom = box
-            for away, crop, (x0, y0) in sorted((c for c in crops if (c[0] > 0) == later), key=lambda c: abs(c[0])):
-                around, (x1, y1) = self.crop_around(crop, int((left + right) / 2 - x0), int(top + 60 - y0), 640, 480)
-                people = self.people_in(around, 0.25).xyxy.tolist()
-                people = [(a + x0 + x1, b + y0 + y1, c + x0 + x1, d + y0 + y1) for a, b, c, d in people]
-                size = max(bottom - top, 110)
-                moved = [np.hypot((p[0] + p[2] - left - right) / 2, p[1] - top) / size for p in people]
-                if not moved or min(moved) > 0.35:
-                    continue  # hidden for a moment
-                left, top, right, bottom = people[int(np.argmin(moved))]
-                if round(away / 3) % 2 == 0:
-                    shirts.append(crop[max(int(top - y0), 0):int(top - y0 + UPPER * (bottom - top)), max(int(left - x0), 0):int(right - x0)])
-        return self.number_reader.read([shirt for shirt in shirts if min(shirt.shape[:2]) > 20])
+            return
+        left, top, right, _ = box
+        around, (x0, y0) = self.crop_around(image, int((left + right) / 2), int(top + 60), 640, 480)
+        people = [(a + x0, b + y0, c + x0, d + y0) for a, b, c, d in self.people_in(around, 0.3).xyxy.tolist()]
+        if box := follower.move(later, people):
+            left, top, right, bottom = map(int, box)
+            shirt = around[max(top - y0, 0):int(top - y0 + UPPER * (bottom - top)), max(left - x0, 0):right - x0]
+            if min(shirt.shape[:2]) > 20:
+                follower.read(later, shirt)
+
+    def player_stats(self):
+        """What each player received; call after finish."""
+        rows = []
+        for frame, (team, result) in sorted(self.receptions.items()):
+            follower = self.numbers.get((frame, team))
+            number = follower and follower.number
+            mark, _, _, sure = result.result()
+            rows.append((team, number, self.names.get(team, {}).get(str(number), ""), mark, sure))
+        return per_player(rows)
 
     def grade_receptions(self):
         """Grade each reception by where the next touch is; again if the story has changed."""
@@ -852,6 +895,8 @@ class BallTracker:
         self.frame_count = frames
         self.ended = True
         self.grade_receptions()
+        self.follow_receivers()
+        self.looking.shutdown()  # waits until the last numbers are read
 
     def measure_touch(self, frame, before, after):
         """Everything rally.py needs, with one zoomed-in look at the people around the ball."""
@@ -869,6 +914,7 @@ class BallTracker:
         touch = {"frame": frame, "size": size, "features": touch_features(before, after, y, size, player, inside, *height_signs),
                 "reach": reach, "leaves": travel(self.path, frame, 1), "arrives": travel(self.path, frame, -1)}
         touch["stopped"], touch["bounced"] = stopped_or_bounced(before, after, size)
+        touch["bounced"] |= bounced_straight(self.path, frame, before, after, size)
         if self.court_corners and reach:  # a near server jumps too close to the camera to tell
             touch["far_server"] = any(court_position(self.court_corners, ((box[0] + box[2]) / 2, box[3]))[1] > END_LINE
                                       for _, _, box in reach)
@@ -917,7 +963,10 @@ class BallTracker:
         detection_result = self.detect_ball_in_frame(frame)
         self.update_tracking(detection_result)
         self.frames.append((self.now, frame))
+        if self.number_reader and self.frame_count % round(KEPT[0] / self.tick) == 0:
+            self.kept.append((self.now, frame.copy()))
         self.count_touches(detection_result)
+        self.follow_receivers()
         last, kind, _ = self.story[-1] if self.story else (0, None, None)
         if kind == "reception" and self.now - last >= LOST and last not in self.receptions:
             self.grade_receptions()
@@ -1077,6 +1126,15 @@ class BallTracker:
             print(f"  rally from frame {self.frame_number(start)} " + ("still on" if end is None else f"to {self.frame_number(end)}: {how}"))
         for side in ("near", "far"):
             print(f"Receptions, {side} side: {summary([r.result()[::3] for team, r in self.receptions.values() if team == side])}")
+        if players := self.player_stats():
+            for row in [{key: key for key in players[0]}, *players]:
+                print("  " + "".join(f"{str(value):{max(len(key), 4) + (8 if key == 'name' else 2)}}" for key, value in row.items()))
+            table = Path(video_path).with_suffix(".players.csv")
+            with table.open("w", newline="", encoding="utf-8-sig") as file:  # so Excel reads the names right
+                writer = csv.DictWriter(file, players[0])
+                writer.writeheader()
+                writer.writerows(players)
+            print(f"Saved to: {table}")
         print(f"Detection rate: {self.total_detections/max(1, self.frame_count - self.total_out)*100:.1f}%")
         
         if self.ball_history['velocities']:

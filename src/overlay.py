@@ -66,10 +66,10 @@ class Overlay:
                 self.paste(frame, (1530, 650), (team, mark, tuple(map(tuple, np.round(flight[:, :2], 2)))), (350, 390), self.paint_court)
             peak = None if flight is None or len(flight) < 2 else round(float(flight[:, 2].max()), 1)
             self.paste(frame, GRADE_PLACE, (mark, sure, metres and round(metres, 1), peak, team), (760, 230), self.paint_grade, ZOOM)
-            number = tracker.numbers.get((start, team))
-            if number and number.done() and number.result():
-                name = tracker.names.get(team, {}).get(str(number.result()), "")
-                self.paste(frame, PLAYER_PLACE, (number.result(), name), (280, 230), self.paint_player, ZOOM)
+            follower = tracker.numbers.get((start, team))
+            if number := follower and follower.number:
+                name = tracker.names.get(team, {}).get(str(number), "")
+                self.paste(frame, PLAYER_PLACE, (number, name), (280, 230), self.paint_player, ZOOM)
         elif kind == "reception" and start not in graded and now - start < PENDING:
             self.draw_zones(frame, team)
             self.paste(frame, (1530, 650), (team, None, ()), (350, 390), self.paint_court)

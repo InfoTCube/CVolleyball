@@ -6,7 +6,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "src"))
 import ball_tracking
-from ball_tracking import BallTracker, ball_height, contact, court_position, find_receiver, hidden_touch, is_serve, kink_and_turn, order_corners, side_of, stopped_or_bounced, stripes, strongest, travel
+from ball_tracking import BallTracker, ball_height, bounced_straight, contact, court_position, find_receiver, hidden_touch, is_serve, kink_and_turn, order_corners, side_of, stopped_or_bounced, stripes, strongest, travel
 from rally import KINDS, Rally
 
 ball_tracking.load_model = lambda path: None  # these checks don't need the models
@@ -118,6 +118,15 @@ def test_stopped_or_bounced():
     assert stopped_or_bounced(np.array([-33, 32]), np.array([-2, 19]), 35) == (True, False)  # a serve into the net
     assert stopped_or_bounced(np.array([-25, 31]), np.array([-15, -39]), 30) == (False, True)  # onto the floor
     assert stopped_or_bounced(np.array([-25, 31]), np.array([8, -30]), 30) == (False, False)  # received
+
+
+def test_bounced_straight():
+    def rise(top, sideways=0):  # comes up from y=700, highest after `top` frames
+        return [(100 + t, 500 + sideways * t, 700 + (t - top) ** 2 - top ** 2, 30) for t in range(1, 20)]
+    down, up = np.array([1, 35]), np.array([1, -30])
+    assert bounced_straight(rise(16), 100, down, up, 30)
+    assert not bounced_straight(rise(28), 100, down, up, 30)  # a pass
+    assert not bounced_straight(rise(16, 9), 100, down, np.array([10, -30]), 30)  # turned by arms
 
 
 def test_rallies():
@@ -338,6 +347,7 @@ if __name__ == "__main__":
     test_travel()
     test_hidden_touch()
     test_rallies()
+    test_bounced_straight()
     test_stopped_or_bounced()
     test_rally()
     test_order_corners()
