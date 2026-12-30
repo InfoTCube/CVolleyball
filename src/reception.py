@@ -6,14 +6,14 @@ flight in metres fits the path in the picture.
 
 The zones are those of the German league's scouting codebook 2026/27 (page 4), which are 1, 2.75
 and 4.5 m around a spot at the net. The codebook has it 3 m from the right sideline; here it is a little
-nearer the middle, where the passes graded perfect by hand land.
+nearer the middle, and the perfect zone is 1.25 m, to fit the passes graded perfect by hand.
 """
 import cv2
 import numpy as np
 
 COURT = np.array([[0, 0], [9, 0], [9, 18], [0, 18]], dtype=np.float32)  # near-left, near-right, far-right, far-left
 SPOT = 3.25  # metres from the right sideline to the setter's spot
-ZONES = (1, 2.75, 4.5)  # metres from there that are still perfect, positive and neutral; the rest is poor
+ZONES = (1.25, 2.75, 4.5)  # metres from there that are still perfect, positive and neutral; the rest is poor
 POSITIVE = ("#", "+")
 # Usual height of a set and its spread, in metres
 # ponytail: matched by eye to 5 setters on the far side; finding their feet before the jump would replace the guess

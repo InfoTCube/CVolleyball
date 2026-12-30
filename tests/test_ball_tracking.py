@@ -9,7 +9,8 @@ import ball_tracking
 from ball_tracking import BallTracker, ball_height, contact, court_position, is_serve, kink_and_turn, order_corners, side_of, stripes, strongest, travel
 from rally import KINDS, Rally
 
-ball_tracking.load_model = lambda path: None  # these checks don't need the model
+ball_tracking.load_model = lambda path: None  # these checks don't need the models
+ball_tracking.load_helper = lambda: None
 
 
 def test_search_window():
@@ -121,6 +122,26 @@ def test_frame_rates():
             assert any(abs(time - real) < 0.07 for time in found[fps]), (fps, found[fps])
 
 
+def test_helper():
+    tracker, asked = BallTracker(), []
+    tracker.helper = lambda images: asked.append(len(images)) or [[(100.0, 50.0, 10.0, 0.9)]] * len(images)
+    tracker.last_center = (90, 50)
+    answers = []
+    for i, _ in enumerate(tracker.look_ahead(frame for frame in range(12))):
+        tracker.ball_history['missed_frames'] = max(0, i - 1)  # lost from the third frame on
+        answers.append(tracker.ask_helper())
+    assert answers[:3] == [[]] * 3 and answers[3] == [([90, 40, 110, 60], 0.9)]
+    assert asked == [9, 3]  # once for each group of frames
+    tracker.last_center = None  # not following a ball
+    assert tracker.ask_helper() == []
+
+    # a less exact position moves the measured flight less
+    path = [(i, 10 * i, 100, 25) for i in range(15)]
+    path[9] = (9, 90, 140, 25)
+    exact, coarse = (np.abs(np.subtract(*contact(path, 7, times))).max() for times in ((), {9}))
+    assert coarse < exact / 2
+
+
 def test_video_ends_after_reception():
     tracker = BallTracker()
     tracker.court_corners, tracker.frame_size = [[300, 1000], [1620, 1000], [1250, 500], [670, 500]], (1920, 1080)
@@ -205,9 +226,10 @@ def test_rally():
     # an unclear touch is only the next serve after a pause
     for pause, kind in ((120, "attack"), (160, "serve")):
         assert rally_of(serve, reception, (35 + pause, ["serve", "attack"], 0, 35, 0, True))[-1][1] == kind
-    # no serve flies for three seconds, so the reception was missed; after a longer pause the next serve was, if the ball flew in
-    for flight, arrives, kind in ((30, None, "reception"), (90, None, "bump"), (170, (10, 0.8), "reception")):
-        assert rally_of(serve, (10 + flight, ["reception"], 1, 36, 0, None, None, arrives))[-1][1] == kind
+    # no serve flies for three seconds, so the reception was missed; after a longer pause the next serve was, if the ball flew in or that wasn't seen
+    for flight, arrives, kind in ((30, None, "reception"), (90, None, "bump"), (170, (10, 0.8), "reception"),
+                                    (170, (3, 0.9), None), (170, None, "reception")):
+        assert rally_of(serve, (10 + flight, ["reception"], 1, 36, 0, None, None, arrives))[-1][1] == (kind or "serve")
     # after a pause the ball is only passed back to the server, until the next serve
     back = 180, ["reception"], 1, 36, 0, None, None, (3, 0.9)
     assert [touch[0] for touch in rally_of(serve, back, (450, ["serve"], 0), (475, ["reception"], 1))] == [10, 450, 475]

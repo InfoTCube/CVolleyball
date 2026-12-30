@@ -260,6 +260,8 @@ def label_receptions(clips):
             grades[clip][str(frame)] = answers[key]
             clip.with_suffix(".receptions.json").write_text(json.dumps(grades[clip]))
         index = max(index + (-1 if key == ord("a") else 1), 0)
+        while key in answers and index < len(todo) and str(todo[index][1]) in grades[todo[index][0]]:
+            index += 1  # on to the next one without a grade
     print("All receptions graded")
 
 

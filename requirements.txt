@@ -1,5 +1,7 @@
 ultralytics>=8.3.0
 openvino
+onnxruntime-directml; sys_platform == "win32"
+onnx; sys_platform == "win32"
 numpy
 torch
 opencv-python

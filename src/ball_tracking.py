@@ -3,20 +3,21 @@ import json
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from itertools import islice
 from math import ceil, dist
 from pathlib import Path
 from queue import Empty, Queue
 from threading import Event, Thread
+from types import SimpleNamespace
 
 import cv2
 import numpy as np
 from ultralytics import YOLO
 
+from models import HELPER_FRAMES, MODEL_SIZE, load_helper, load_model
 from overlay import Overlay
 from rally import Rally
 from reception import FPS, SPOT, ZONES, grade, summary
-
-MODEL_SIZE = (384, 640)  # height, width; 16:9-ish so no compute is wasted on padding
 
 # Possible touches; rally.py decides which are real
 # "Frames" here are 1/30 s, whatever the frame rate of the video: see BallTracker.set_fps.
@@ -29,6 +30,9 @@ TOUCH_SPACING = 4  # frames between possible touches; an attack and its block ar
 TOUCH_CONTEXT = 12  # frames looked at on each side to pick the strongest ones
 MAX_SPEED = 110  # px/frame; anything faster is the tracker switching to another ball
 LOW_CONFIDENCE = 0.1  # enough for a detection right where the ball should be
+MISSING = 2  # frames without the ball before the helper is asked, which takes as long as 4 pictures
+HELPER_WEIGHT = 0.3  # of its less exact positions, when timing a touch
+HELPED_BONUS = -0.5  # for rally.py: more of the ball is seen, so more looks like a touch
 STILL_FRAMES = 3  # something seen this often in one spot is not a ball in flight
 MEMORY = 300  # frames; a yellow shirt in the crowd is forgotten too soon with less
 HELD_FRAMES = 20  # a ball seen this often in one spot is being held, not played
@@ -50,23 +54,11 @@ COURT = np.array([[0, 0], [9, 0], [9, 18], [0, 18]], dtype=np.float32)
 BALL_WIDTH = 0.21  # metres
 
 
-def load_model(path):
-    """Load the OpenVINO version of a .pt model, exporting it on first use or after retraining."""
-    pt = Path(path)
-    exported = pt.with_name(pt.stem + "_openvino_model")
-    meta = exported / "metadata.yaml"
-    if not meta.exists() or meta.stat().st_mtime < pt.stat().st_mtime:
-        YOLO(path).export(format="openvino", imgsz=MODEL_SIZE)
-    model = YOLO(str(exported), task="detect")
-    model(np.zeros((*MODEL_SIZE, 3), np.uint8), imgsz=MODEL_SIZE, verbose=False)  # compile now, not on frame 1
-    return model
-
-
 def read_frames(cap, step=1):
     """Yield every step-th frame, decoded in a background thread; releases cap when done."""
     # ponytail: never drops frames, so a live camera would lag if processing falls behind.
     # Drop the oldest queued frame instead when adding camera input.
-    frames, stop = Queue(8), Event()
+    frames, stop = Queue(HELPER_FRAMES + 3), Event()  # enough for BallTracker.watch to look ahead
 
     def work():
         while not stop.is_set():
@@ -160,11 +152,11 @@ def ball_height(corners, x, y, size):
             float(np.log(size / size_at(NET))))
 
 
-def contact(points, frame):
+def contact(points, frame, coarse=()):
     """Ball velocity just before and after a frame, in px/frame, or None if too little is known.
 
     Fits one flight curve (gravity included) whose velocity may jump at `frame`, so for an
-    ordinary arc both are about the same however fast the ball is.
+    ordinary arc both are about the same however fast the ball is. coarse: times of less exact points.
     """
     points = np.array([p[:3] for p in points if abs(p[0] - frame) <= TOUCH_WINDOW], float)
     if len(points) < 2 * TOUCH_POINTS:
@@ -184,7 +176,8 @@ def contact(points, frame):
         return None
     # Weak penalty on curvature: over a short window a kink and a bend look alike
     basis = np.column_stack([np.ones_like(t), t, t ** 2, np.maximum(t, 0)])
-    fit = np.linalg.lstsq(np.vstack([basis, [0, 0, 30, 0]]), np.vstack([xy, [0, 0]]), rcond=None)[0]
+    weight = np.array([HELPER_WEIGHT if frame + time in coarse else 1 for time in t])[:, None]
+    fit = np.linalg.lstsq(np.vstack([basis * weight, [0, 0, 30, 0]]), np.vstack([xy * weight, [0, 0]]), rcond=None)[0]
     return fit[1], fit[1] + fit[3]
 
 
@@ -279,6 +272,10 @@ class BallTracker:
         # Ball detection model
         self.ball_model = load_model(ball_model_path)
         self.person_model = load_model(person_model_path)
+        self.helper = None if isinstance(self.ball_model, YOLO) else load_helper()  # needs the graphics chip
+        self.ahead, self.at = [], 0  # the frames read together, and which of them is next
+        self.helped = None  # what the helper sees in them, once it was asked
+        self.coarse = set()  # times of the positions in path that came from it
         self.last_center = None  # last real detection, centre of the search window
         self.velocity = (0, 0)  # px/frame between the last real detections
         self.frame_size = None
@@ -294,6 +291,8 @@ class BallTracker:
         self.judged = -TOUCH_WINDOW - 1  # the last moment looked at for a touch
         self.kinks = deque(maxlen=2 * TOUCH_CONTEXT + 1)  # (frame, kink, (velocity before, after))
         self.rally = Rally()
+        if self.helper:
+            self.rally.bonus = HELPED_BONUS
         # The story so far; earlier touches can still change when later ones are seen
         self.touches = []  # frame numbers (from 0) of touches and bounces
         self.contacts = []  # for each touch: (type, player's box or None)
@@ -359,7 +358,28 @@ class BallTracker:
         if not fps and not 10 <= stated <= 250:
             print(f"The file states {stated:.0f} FPS, which can't be right, so 30 is used. Set it with --fps.")
         self.set_fps(fps or (stated if 10 <= stated <= 250 else FPS))
-        return read_frames(cap, self.step)
+        return self.look_ahead(read_frames(cap, self.step))
+
+    def look_ahead(self, frames):
+        """Read a few frames at once, for the helper."""
+        try:
+            while ahead := list(islice(frames, HELPER_FRAMES)):
+                self.ahead, self.helped = ahead, None
+                for self.at, frame in enumerate(ahead):
+                    yield frame
+        finally:
+            frames.close()
+
+    def ask_helper(self):
+        """[(bbox, confidence), ...] in this frame, if our own model has lost the ball it was following."""
+        if not self.helper or not self.ahead or not self.last_center:
+            return []
+        if self.helped is None:
+            if self.ball_history['missed_frames'] < MISSING:
+                return []
+            self.helped = self.helper(self.ahead)
+        return [([int(x - radius), int(y - radius), int(x + radius), int(y + radius)], confidence)
+                for x, y, radius, confidence in self.helped[self.at]]
 
     @property
     def now(self):
@@ -474,7 +494,7 @@ class BallTracker:
         """Wykryj piłkę w klatce"""
         self.frame_size = (frame.shape[1], frame.shape[0])
         x0, y0, w, h = self.search_window(*self.frame_size)
-        if self.frames_seen % 5 == 0 and self.striped_frames < 3:
+        if self.frames_seen % (5 if self.frames_seen < MEMORY else 30) == 0 and self.striped_frames < 3:
             if self.checked_frame is not None and stripes(frame, self.checked_frame) > 0.05:
                 self.striped_frames += 1
             self.checked_frame = frame.copy()  # the caller may draw on the original
@@ -487,7 +507,8 @@ class BallTracker:
                                 verbose=False, conf=LOW_CONFIDENCE)[0].boxes
         found = [([int(left) + x0, int(top) + y0, int(right) + x0, int(bottom) + y0], confidence)
                  for (left, top, right, bottom), confidence in zip(boxes.xyxy.tolist(), boxes.conf.tolist())]
-        best = self.choose_ball(found)
+        coarse = not found
+        best = self.choose_ball(found or self.ask_helper())
         if best is None:
             return {'is_detected': False}
         bbox, confidence = best
@@ -500,6 +521,7 @@ class BallTracker:
             'center': ((bbox[0] + bbox[2]) // 2, (bbox[1] + bbox[3]) // 2),
             'confidence': confidence,
             'size': (bbox[2] - bbox[0], bbox[3] - bbox[1]),
+            'coarse': coarse,
             'is_detected': True
         }
     
@@ -586,14 +608,16 @@ class BallTracker:
         now = self.now
         if detection_result['is_detected']:
             self.path.append((now, *detection_result['center'], max(detection_result['size'])))
+            if detection_result.get('coarse'):
+                self.coarse.add(now)
         while self.path and self.path[0][0] < now - 300:
-            self.path.popleft()
+            self.coarse.discard(self.path.popleft()[0])
         while self.judged + 1 + TOUCH_WINDOW <= now + 1e-6:
             self.judged += 1
             self.look_for_touch(self.judged)
 
     def look_for_touch(self, time):
-        velocities = contact(self.path, time)
+        velocities = contact(self.path, time, self.coarse)
         kink, turn = kink_and_turn(*velocities) if velocities else (0, 0)
         if turn < TOUCH_ANGLE:
             kink = 0
@@ -720,12 +744,24 @@ class BallTracker:
 
     def pictures(self, frames):
         """Track the ball in these frames and draw on them; each comes 0.8 s late, when its touches are known."""
-        overlay = Overlay(self)
+        overlay, drawing, drawn = Overlay(self), ThreadPoolExecutor(1), None
+
+        def draw(known, image, number):
+            overlay.tracker = known
+            return overlay.draw(image, number)
+
         for frame in frames:
-            self.process_frame(frame)
+            self.process_frame(frame)  # while the picture before is drawn
+            if drawn:
+                yield drawn.result()
+                drawn = None
             if len(self.frames) == self.frames.maxlen:
                 number, image = self.frames.popleft()  # not looked at any more, so it can be drawn on
-                yield overlay.draw(image, number)
+                known = SimpleNamespace(**{**vars(self), "path": list(self.path), "receptions": dict(self.receptions)})
+                drawn = drawing.submit(draw, known, image, number)
+        if drawn:
+            yield drawn.result()
+        overlay.tracker = self
         self.finish()
         for number, image in self.frames:
             yield overlay.draw(image, number)
@@ -747,7 +783,7 @@ class BallTracker:
         print(f"=== BALL TRACKING ===")
         print(f"Video: {video_path}")
         print(f"Size: {width}x{height}, FPS: {fps or cap.get(cv2.CAP_PROP_FPS):.1f}, Frames: {total_frames}")
-        print(f"Ball model: {self.ball_model.__class__.__name__}")
+        print(f"Running on: {'graphics chip' if self.helper else 'processor'}")
         print("Keys:")
         print("  'q' - quit")
         print("  'p' - pause")
@@ -872,7 +908,7 @@ if __name__ == "__main__":
     parser.add_argument("--setter", type=float, default=SPOT, metavar="M",
                         help="metres from the right sideline to the setter's spot (default: %(default)s)")
     parser.add_argument("--zones", type=float, nargs=3, default=ZONES, metavar=("PERFECT", "POSITIVE", "NEUTRAL"),
-                        help="how far from that spot, in metres, a pass still gets each grade (default: 1 2.75 4.5)")
+                        help="how far from that spot, in metres, a pass still gets each grade (default: 1.25 2.75 4.5)")
     parser.add_argument("--fps", type=float, help="frame rate of the video, if the file states a wrong one")
     args = parser.parse_args()
     if args.fps is not None and not 10 <= args.fps <= 250:
@@ -880,7 +916,7 @@ if __name__ == "__main__":
     if not 0 <= args.setter <= 9:
         parser.error("--setter must be between 0 and 9, the width of the court")
     if not 0 < args.zones[0] < args.zones[1] < args.zones[2]:
-        parser.error("--zones must grow, for example: --zones 1 2.75 4.5")
+        parser.error("--zones must grow, for example: --zones 1.25 2.75 4.5")
 
     tracker = BallTracker()
     tracker.setter_spot, tracker.zones = args.setter, args.zones

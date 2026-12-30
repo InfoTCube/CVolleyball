@@ -12,7 +12,7 @@ Goal of this program is to automate the technical assessment of volleyball recep
 *One rally, with the type and team (near or far side) of each touch found automatically. A light touch between the serve and the reception is missed. The coloured labels were added for this video; the live view shows only serves and receptions.*
 
 ## ✅ What works now
-- **Ball tracking in real time on a laptop CPU:** 25 to 30 FPS on 1080p video with the live view open (Ryzen 5 PRO 4650U, no GPU).
+- **Ball tracking in real time on a laptop:** 25 to 34 FPS on 1080p video, using the graphics built into the processor (Ryzen 5 PRO 4650U). A 3-minute match played at 30 FPS with the live view open.
 - **Live reception view:** 0.8 s behind the video, it shows the pass in the air, where it lands between the zones, its grade and distance, and all grades so far for each side.
 - **Touch counting:** each rally starts at the serve, then every touch and bounce is counted.
 - **Touch types:** serve, reception, set, attack, bump, block and floor.
@@ -21,16 +21,16 @@ Goal of this program is to automate the technical assessment of volleyball recep
 - **Reception grades:** `#` perfect, `+` positive, `!` neutral, `-` poor, `/` over the net, `=` point lost. Every reception found gets a grade; a `?` marks a best guess, when the ball was not seen well enough. A summary for each side is printed at the end. Needs the court corners.
 - **Difficult footage:** handles the ball leaving the picture, spare balls held by ball kids, and interlaced video.
 
-**Accuracy so far**, on 297 hand-marked touches and bounces in 19 clips, each clip judged by touch settings learned only from the other 18: 222 found with 15 false alarms, 194 of those 222 with the right type, and 196 of 204 on the right side of the net. It found 49 of 54 serves with 2 false ones, and 35 of 42 receptions with 5 false ones. The rules on top of those settings were chosen on these same clips. Expect less in a new gym: in the last test on three gyms the program had never seen, just before the latest changes, it found 40 of 55 with 8 false alarms.
+**Accuracy so far**, on 297 hand-marked touches and bounces in 19 clips, each clip judged by touch settings learned only from the other 18: 204 found with 10 false alarms, 173 of those 204 with the right type, and 184 of 189 on the right side of the net. It found 49 of 54 serves with 3 false ones, and 36 of 42 receptions with 5 false ones. This is with the graphics chip. The rules on top of those settings were chosen on these same clips. Expect less in a new gym: in the last test on three gyms the program had never seen, several versions ago, it found 40 of 55 with 8 false alarms.
 
-Of 39 receptions graded by hand in these clips, the program found 31. It was sure about 23: 21 agree on positive or not, and 17 have exactly the same grade. Its 8 best guesses (`?`) are much less reliable: 4 agree and 3 are the same. The settings were chosen on these same clips, so expect less on new ones.
+Of 39 receptions graded by hand in these clips, the program found 37. It was sure about 25: 24 agree on positive or not, and 21 have exactly the same grade. Its 12 best guesses (`?`) are less reliable: 9 agree and 4 are the same. The settings were chosen on these same clips, so expect less on new ones.
 
 ## 🏐 How it works
 1. A small YOLO model looks for the ball in a window around its last position, or scans the whole picture when it is lost.
 2. The tracker picks the ball that fits the expected path and ignores ones that stay still.
 3. A free ball follows a smooth curve, so a sudden kink in its path is a touch or a bounce.
 4. Each possible touch is scored by how the ball moves, where it is and who is near. The court corners also tell how large a ball lying on the floor would look there, which gives away floor bounces. Then the most likely story of the whole rally wins, so later touches can correct earlier ones: a reception follows a serve, an attack follows a set, and the ball changes sides after an attack.
-5. For a reception, the court corners give the camera's position, and gravity and air resistance then leave only one flight in metres that fits the pass. Where it meets the next touch gives the distance from the setter's spot, 3.25 m from the right sideline: up to 1 m is perfect, 2.75 m positive, 4.5 m neutral. A pass lower than about 2 m at the setter is neutral at best.
+5. For a reception, the court corners give the camera's position, and gravity and air resistance then leave only one flight in metres that fits the pass. Where it meets the next touch gives the distance from the setter's spot, 3.25 m from the right sideline: up to 1.25 m is perfect, 2.75 m positive, 4.5 m neutral. A pass lower than about 2 m at the setter is neutral at best.
 
 The model started from `yolo11n-volleyball.pt` in [jadidimohammad/volleyball-tracking](https://github.com/jadidimohammad/volleyball-tracking), trained on the "Volleyvision" dataset (~17,000 images). It was then retrained in two rounds on 1,083 labelled frames from this kind of footage. On 251 held-out frames, many picked because the ball is hard to see, its precision is 0.84 and its recall 0.70.
 
@@ -58,7 +58,7 @@ Run the main analysis script, specifying the path to your volleyball video.
 ```bash
 python src/ball_tracking.py path/to/video.mp4
 ```
-Options: `-o out.mp4` saves the annotated video, `--court` lets you click the 4 court corners (saved next to the video, needed to tell the teams apart and to grade receptions), `--no-show` runs without a window. `--setter 3.25` sets the setter's spot, in metres from the right sideline, and `--zones 1 2.75 4.5` how far from it a pass is still perfect, positive and neutral. `--fps 50` sets the frame rate if the file states a wrong one. The first run exports the model to OpenVINO, which makes it faster on a CPU.
+Options: `-o out.mp4` saves the annotated video, `--court` lets you click the 4 court corners (saved next to the video, needed to tell the teams apart and to grade receptions), `--no-show` runs without a window. `--setter 3.25` sets the setter's spot, in metres from the right sideline, and `--zones 1.25 2.75 4.5` how far from it a pass is still perfect, positive and neutral. `--fps 50` sets the frame rate if the file states a wrong one. On Windows the models run on the graphics chip if it is fast enough, together with a second ball model, [VballNet](https://github.com/asigatchov/fast-volleyball-tracking-inference), which looks at 9 frames at once and helps out when the ball is lost. Otherwise only our own model runs, on the processor. The first run converts the models, which takes a moment.
 
 ### Improving ball detection
 ```bash

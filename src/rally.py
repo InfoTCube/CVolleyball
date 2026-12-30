@@ -48,6 +48,7 @@ class Rally:
         self.mean, self.spread, self.weights, self.usual, self.order, self.gap_mean, self.gap_spread = (
             np.array(settings[name]) for name in ("mean", "spread", "weights", "usual", "order", "gap_mean", "gap_spread"))
         self.same = same_team_table()
+        self.bonus = TOUCH_BONUS
         self.touches = []  # everything added so far
         self.best = []  # for each: score of the best story ending there, by [kind, side]
         self.value = []  # for each: the highest of those scores
@@ -56,7 +57,7 @@ class Rally:
     def own_score(self, touch):
         """How well each [kind, side] fits this touch on its own, compared with no touch at all."""
         x = np.append((np.array(touch["features"]) - self.mean) / self.spread, 1) @ self.weights
-        x = x - x[0] - 0.5 * (self.usual - self.usual[0]) + TOUCH_BONUS
+        x = x - x[0] - 0.5 * (self.usual - self.usual[0]) + self.bonus
         score = np.repeat(x[:, None], 2, axis=1)
         toward_near = np.array([1, -1])
         for i, kind in enumerate(KINDS):
@@ -84,8 +85,11 @@ class Rally:
 
     @staticmethod
     def flew_in(touch):
-        """For [near, far]: whether the ball comes from across the net, as every reception marked by hand does."""
-        distance, size_before = touch.get("arrives") or (0, 0)
+        """For [near, far]: whether the ball comes from across the net, as every reception marked by hand does.
+        Unknown counts as yes, so a good rally is not thrown away because the ball was lost for a moment."""
+        if not touch.get("arrives"):
+            return np.array([True, True])
+        distance, size_before = touch["arrives"]
         return np.array([distance > 6, size_before > 1.05])
 
     def follow(self, gap):
