@@ -132,8 +132,8 @@ def test_bounced_straight():
 def test_rallies():
     story = [(100, "serve", "near"), (112, "other", None), (300, "serve", "far"), (325, "reception", "near"), (370, "set", "near"),
              (395, "attack", "near"), (410, "floor", None), (600, "serve", "far"), (625, "reception", "near")]
-    assert Rally.rallies(story, 640) == [(100, 112, "serve error"), (300, 410, "floor"), (600, None, None)]
-    assert Rally.rallies(story, 720)[-1] == (600, 625, "untouched")
+    assert Rally.rallies(story, 640) == [(100, 112, "serve error", "far"), (300, 410, "floor", "far"), (600, None, None, None)]
+    assert Rally.rallies(story, 720)[-1] == (600, 625, "untouched", None)
 
 
 def test_frame_rates():

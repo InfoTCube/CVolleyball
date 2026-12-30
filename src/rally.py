@@ -26,6 +26,7 @@ TOWARD_CAMERA = 28  # px/frame downwards; an attack leaving faster than this com
 # Frames of 1/30 s, whatever the frame rate of the video
 RALLY_BREAK = 110  # frames without a touch after which anything before says little
 SERVE_PAUSE = 150  # frames; a serve rarely comes sooner after another touch, 100 was the shortest in the marked clips
+TOO_SOON = 90  # frames; no serve comes this soon after another touch: it went over the net off a block
 NET_AFTER = 8, 20  # frames from a serve to the net
 SERVE_FLIGHT = 60  # frames; the reception comes 16 to 38 after the serve in the marked clips
 FORGET = 400  # frames after which only the best story so far counts
@@ -109,7 +110,7 @@ class Rally:
             score = self.order - 0.5 * ((np.log(gap) - self.gap_mean) / self.gap_spread) ** 2 - np.log(self.gap_spread / 0.8)
             score[RECEPTION] += FOLLOWED
         if gap < SERVE_PAUSE:
-            score[:, SERVE] -= 3
+            score[:, SERVE] -= 3 if gap >= TOO_SOON else 13
         return score
 
     def add(self, touch):
@@ -146,19 +147,22 @@ class Rally:
 
     @staticmethod
     def rallies(story, now):
-        """[(start, end, how), ...] of the rallies in this story [(frame, kind, team), ...]; no end while it is on.
+        """[(start, end, how, won), ...] of the rallies in this story [(frame, kind, team), ...]; no end while it is on.
 
         how: "serve error", "floor", or "untouched" when it is not known where the ball went.
+        won: the side that serves next, as whoever wins a rally does; None after the last one.
         """
         found = []
-        for i, (frame, kind, _) in enumerate(story):
+        for i, (frame, kind, team) in enumerate(story):
             before = story[i - 1] if i else None
             if not before or kind == "serve" or frame - before[0] >= SERVE_PAUSE:
-                found.append([frame, None, None])
+                if found and kind == "serve":
+                    found[-1][3] = team
+                found.append([frame, None, None, None])
             following = story[i + 1] if i + 1 < len(story) else (now, None, None)
             if following[1] == "serve" or following[0] - frame >= UNTOUCHED:
                 served = kind in NO_TEAM and before and before[1] == "serve" and frame - before[0] <= SERVE_FLIGHT
-                found[-1][1:] = frame, "serve error" if served else "floor" if kind in NO_TEAM else "untouched"
+                found[-1][1:3] = frame, "serve error" if served else "floor" if kind in NO_TEAM else "untouched"
         return [tuple(rally) for rally in found]
 
     def story(self):

@@ -1122,8 +1122,9 @@ class BallTracker:
         for number, (kind, _), team in zip(self.touches, self.contacts, self.teams):
             print(f"  frame {self.frame_number(number)}: {kind}" + (f" ({team} team)" if team else ""))
         print(f"Rallies: {len(self.serves)}, starting at frames {[self.frame_number(t) for t in self.serves]}")
-        for start, end, how in Rally.rallies(self.story, self.now):
-            print(f"  rally from frame {self.frame_number(start)} " + ("still on" if end is None else f"to {self.frame_number(end)}: {how}"))
+        for start, end, how, won in Rally.rallies(self.story, self.now):
+            print(f"  rally from frame {self.frame_number(start)} " + ("still on" if end is None else f"to {self.frame_number(end)}: {how}")
+                  + (f", won by the {won} side" if won else ""))
         for side in ("near", "far"):
             print(f"Receptions, {side} side: {summary([r.result()[::3] for team, r in self.receptions.values() if team == side])}")
         if players := self.player_stats():
