@@ -29,6 +29,8 @@ TOUCH_KINK = 8  # px/frame sudden change of velocity
 TOUCH_ANGLE = 12  # degrees; a ball flying at the camera speeds up without turning
 TOUCH_SPACING = 4  # frames between possible touches; an attack and its block are this close
 TOUCH_CONTEXT = 12  # frames looked at on each side to pick the strongest ones
+HIDDEN = 5, 18  # frames; how long the ball can be hidden while it is touched
+HIDDEN_KINK = 35  # px/frame, sudden change of velocity while it was hidden
 MAX_SPEED = 110  # px/frame; anything faster is the tracker switching to another ball
 LOW_CONFIDENCE = 0.1  # enough for a detection right where the ball should be
 DELAY = 32  # frames between reading a picture and showing it; enough to find who received
@@ -204,6 +206,51 @@ def contact(points, frame, coarse=()):
     weight = np.array([HELPER_WEIGHT if frame + time in coarse else 1 for time in t])[:, None]
     fit = np.linalg.lstsq(np.vstack([basis * weight, [0, 0, 30, 0]]), np.vstack([xy * weight, [0, 0]]), rcond=None)[0]
     return fit[1], fit[1] + fit[3]
+
+
+def hidden_touch(points, frame):
+    """A touch at this frame while the ball was hidden: (x, y, size, velocity before, after), or None.
+
+    The flights seen before and after the gap must be smooth, meet at this frame and turn there.
+    """
+    points = np.array([p[:4] for p in points if abs(p[0] - frame) <= 2 * HIDDEN[1]], float).reshape(-1, 4)
+    before, after = points[points[:, 0] < frame], points[points[:, 0] >= frame]
+    if not len(before) or not len(after) or not HIDDEN[0] <= after[0, 0] - before[-1, 0] <= HIDDEN[1]:
+        return None
+    first, last = before[-1, 0], after[0, 0]
+    before, after = before[before[:, 0] > first - 16][-9:], after[after[:, 0] < last + 16][:9]
+    if min(len(before), len(after)) < 4:
+        return None
+    size = np.median(np.r_[before[:, 3], after[:, 3]])
+
+    def fly(seen, time):  # place and velocity at this time, and the largest error
+        t = seen[:, 0] - time
+        basis = np.column_stack([np.ones_like(t), t, t ** 2])
+        fit = np.linalg.lstsq(np.vstack([basis, [0, 0, 12]]), np.vstack([seen[:, 1:3], [0, 0]]), rcond=None)[0]
+        return fit[0], fit[1], np.abs(basis @ fit - seen[:, 1:3]).max()
+
+    def apart(time):
+        return np.linalg.norm(fly(before, time)[0] - fly(after, time)[0])
+
+    meet = min(np.arange(first, last + 0.1), key=apart)
+    if abs(meet - frame) > 1.5:  # it moves a little with every new position
+        return None
+    (here, arriving, error), (there, leaving, other_error) = fly(before, meet), fly(after, meet)
+    if apart(meet) > size or max(error, other_error) > 0.7 * size or np.linalg.norm(leaving - arriving) < HIDDEN_KINK:
+        return None
+    return (*((here + there) / 2).round().astype(int).tolist(), float(size), arriving, leaving)
+
+
+def stopped_or_bounced(before, after, size):
+    """Whether the ball died (in the net), and whether it bounced off the floor, from its velocity before and after.
+
+    The floor keeps the ball on its line; arms nearly always turn it.
+    """
+    if abs(before[0]) < 0.4 * size:
+        return False, False
+    kept = after[0] / before[0]
+    return (bool(abs(before[0]) > 0.5 * size and kept < 0.3 and after[1] > 0),
+            bool(0.5 < kept < 1 and before[1] > 0.4 * size and after[1] < -0.4 * size))
 
 
 def travel(path, frame, ahead):
@@ -696,7 +743,15 @@ class BallTracker:
             return
         frame, _, velocities = self.kinks[TOUCH_CONTEXT]
         last = self.rally.touches[-1]["frame"] if self.rally.touches else -TOUCH_SPACING
-        if frame - last < TOUCH_SPACING or frame not in strongest({f: kink for f, kink, _ in self.kinks}):
+        if frame - last < TOUCH_SPACING:
+            return
+        seen = any(kink >= TOUCH_KINK and abs(other - frame) <= 6 for other, kink, _ in self.kinks)
+        if hidden := None if seen else hidden_touch(self.path, frame):
+            *place, size, before, after = hidden
+            velocities = before, after
+            self.path.insert(sum(point[0] < frame for point in self.path), (frame, *place, size))
+            self.coarse.add(frame)
+        elif frame not in strongest({f: kink for f, kink, _ in self.kinks}):
             return
         self.rally.add(self.measure_touch(frame, *velocities))
         story = self.rally.story()
@@ -813,6 +868,7 @@ class BallTracker:
         reach = [person for person in people if person[0] < REACH]
         touch = {"frame": frame, "size": size, "features": touch_features(before, after, y, size, player, inside, *height_signs),
                 "reach": reach, "leaves": travel(self.path, frame, 1), "arrives": travel(self.path, frame, -1)}
+        touch["stopped"], touch["bounced"] = stopped_or_bounced(before, after, size)
         if self.court_corners and reach:  # a near server jumps too close to the camera to tell
             touch["far_server"] = any(court_position(self.court_corners, ((box[0] + box[2]) / 2, box[3]))[1] > END_LINE
                                       for _, _, box in reach)
@@ -1017,6 +1073,8 @@ class BallTracker:
         for number, (kind, _), team in zip(self.touches, self.contacts, self.teams):
             print(f"  frame {self.frame_number(number)}: {kind}" + (f" ({team} team)" if team else ""))
         print(f"Rallies: {len(self.serves)}, starting at frames {[self.frame_number(t) for t in self.serves]}")
+        for start, end, how in Rally.rallies(self.story, self.now):
+            print(f"  rally from frame {self.frame_number(start)} " + ("still on" if end is None else f"to {self.frame_number(end)}: {how}"))
         for side in ("near", "far"):
             print(f"Receptions, {side} side: {summary([r.result()[::3] for team, r in self.receptions.values() if team == side])}")
         print(f"Detection rate: {self.total_detections/max(1, self.frame_count - self.total_out)*100:.1f}%")

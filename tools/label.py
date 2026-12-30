@@ -186,7 +186,10 @@ def label_touches(video):
 
 
 def program_receptions(clip):
-    """[[frame, frame of the next touch, grade or None], ...] by the program, kept in clip.program.json."""
+    """[[frame, frame of the next touch, grade or None], ...] by the program, kept in clip.program.json.
+
+    Also where a reception should be after a serve, if none was found, so the missed ones can be marked.
+    """
     saved = clip.with_suffix(".program.json")
     if not saved.exists():
         from ball_tracking import BallTracker, court_file
@@ -198,11 +201,32 @@ def program_receptions(clip):
         for frame in tracker.watch(cv2.VideoCapture(str(clip))):
             tracker.process_frame(frame)
         tracker.finish()
+        kinds = [kind for kind, _ in tracker.contacts]
         saved.write_text(json.dumps([
+            [tracker.frame_number(frame + 22), tracker.frame_number(frame + 70), None] if kind == "serve" else
             [tracker.frame_number(frame), tracker.frame_number(min((t for t in tracker.touches if t > frame), default=frame + 45)),
              tracker.receptions[frame][1].result()[0] if frame in tracker.receptions else None]
-            for frame, (kind, _) in zip(tracker.touches, tracker.contacts) if kind == "reception"]))
+            for frame, kind, following in zip(tracker.touches, kinds, [*kinds[1:], None])
+            if kind == "reception" or kind == "serve" and following != "reception"]))
     return json.loads(saved.read_text())
+
+
+def ask_number(views):
+    """The shirt number typed while the reception plays on, or "" if it can't be told."""
+    number = ""
+    while True:
+        for view in views:
+            view = view.copy()
+            cv2.putText(view, f"Number of the player who received: {number}_", (30, 420), cv2.FONT_HERSHEY_SIMPLEX, 1.5, (0, 255, 255), 4)
+            cv2.putText(view, "type it, then ENTER   (only ENTER = can't tell)", (30, 470), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 255), 2)
+            cv2.imshow(WINDOW, view)
+            key = cv2.waitKey(33) & 0xFF
+            if key in (13, 27):
+                return number
+            if key == 8:
+                number = number[:-1]
+            elif chr(key).isdigit() and key < 128 and len(number) < 2:
+                number += chr(key)
 
 
 def label_receptions(clips):
@@ -259,6 +283,11 @@ def label_receptions(clips):
         if key in answers:
             grades[clip][str(frame)] = answers[key]
             clip.with_suffix(".receptions.json").write_text(json.dumps(grades[clip]))
+            if clips and answers[key] != "x":
+                saved = clip.with_suffix(".numbers.json")
+                numbers = json.loads(saved.read_text()) if saved.exists() else {}
+                numbers[str(frame)] = ask_number(views)
+                saved.write_text(json.dumps(numbers))
         index = max(index + (-1 if key == ord("a") else 1), 0)
         while key in answers and index < len(todo) and str(todo[index][1]) in grades[todo[index][0]]:
             index += 1  # on to the next one without a grade
@@ -280,9 +309,12 @@ if __name__ == "__main__":
     elif args.mode == "touches":
         label_touches(args.video)
     else:
-        from ball_tracking import pick_court  # slow to load, and only needed here
-        ok, first = cv2.VideoCapture(str(args.video)).read()
-        if not ok:
-            parser.error(f"cannot open {args.video}")
-        pick_court(first, args.video)
+        from ball_tracking import court_file, pick_court  # slow to load, and only needed here
+        for video in args.videos:
+            if len(args.videos) > 1 and court_file(video).exists():
+                continue
+            ok, first = cv2.VideoCapture(str(video)).read()
+            if not ok:
+                parser.error(f"cannot open {video}")
+            pick_court(first, video)
     cv2.destroyAllWindows()

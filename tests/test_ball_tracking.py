@@ -6,7 +6,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "src"))
 import ball_tracking
-from ball_tracking import BallTracker, ball_height, contact, court_position, find_receiver, is_serve, kink_and_turn, order_corners, side_of, stripes, strongest, travel
+from ball_tracking import BallTracker, ball_height, contact, court_position, find_receiver, hidden_touch, is_serve, kink_and_turn, order_corners, side_of, stopped_or_bounced, stripes, strongest, travel
 from rally import KINDS, Rally
 
 ball_tracking.load_model = lambda path: None  # these checks don't need the models
@@ -100,6 +100,31 @@ def test_kinks():
     towards_camera = [(t, 100 * 1.12 ** t, 80 * 1.12 ** t, 25) for t in range(24)]
     assert strongest(kinks(towards_camera)) == []  # faster and faster, but no turn
     assert strongest({10: 30, 11: 40, 14: 9, 15: 20, 16: 5}) == [11, 15]
+
+
+def test_hidden_touch():
+    """The ball comes in from the left, is hidden for 8 frames and flies back up to the left."""
+    def path(turned):
+        there = [(t, 500 + 20 * (t - 50), 600 + 15 * (t - 50), 30) for t in range(35, 47)]
+        side = -20 if turned else 20
+        return there + [(t, 500 + side * (t - 50), 600 + (-15 if turned else 15) * (t - 50), 30) for t in range(54, 66)]
+    x, y, size, before, after = hidden_touch(path(True), 50)
+    assert abs(x - 500) < 5 and abs(y - 600) < 5 and size == 30 and before[0] > 0 > after[0]
+    assert hidden_touch(path(True), 58) is None  # not where they meet
+    assert hidden_touch(path(False), 50) is None  # it just flew on
+
+
+def test_stopped_or_bounced():
+    assert stopped_or_bounced(np.array([-33, 32]), np.array([-2, 19]), 35) == (True, False)  # a serve into the net
+    assert stopped_or_bounced(np.array([-25, 31]), np.array([-15, -39]), 30) == (False, True)  # onto the floor
+    assert stopped_or_bounced(np.array([-25, 31]), np.array([8, -30]), 30) == (False, False)  # received
+
+
+def test_rallies():
+    story = [(100, "serve", "near"), (112, "other", None), (300, "serve", "far"), (325, "reception", "near"), (370, "set", "near"),
+             (395, "attack", "near"), (410, "floor", None), (600, "serve", "far"), (625, "reception", "near")]
+    assert Rally.rallies(story, 640) == [(100, 112, "serve error"), (300, 410, "floor"), (600, None, None)]
+    assert Rally.rallies(story, 720)[-1] == (600, 625, "untouched")
 
 
 def test_frame_rates():
@@ -311,6 +336,9 @@ if __name__ == "__main__":
     test_video_ends_after_reception()
     test_frame_rates()
     test_travel()
+    test_hidden_touch()
+    test_rallies()
+    test_stopped_or_bounced()
     test_rally()
     test_order_corners()
     test_ball_height()

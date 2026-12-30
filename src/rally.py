@@ -10,11 +10,12 @@ from pathlib import Path
 import numpy as np
 
 KINDS = ["none", "serve", "reception", "bump", "set", "attack", "block", "floor", "other"]
-SERVE, BLOCK = KINDS.index("serve"), KINDS.index("block")
+SERVE, RECEPTION, BLOCK = (KINDS.index(kind) for kind in ("serve", "reception", "block"))
 FALLING = 5  # in the features: how fast the ball moves down after the touch, in 20 px/frame
 TOSSED = 11  # and whether it looks like a toss and a serve
 SIDES = ["near", "far"]
 NO_TEAM = ("floor", "other")
+LANDED = [KINDS.index(kind) for kind in NO_TEAM]
 # Chance that the next touch is by the same team, after each type of touch
 SAME_TEAM = {"serve": 0.03, "reception": 0.96, "set": 0.96, "attack": 0.04, "bump": 0.85}
 # Ball sizes in px halfway between the near and the far side
@@ -25,9 +26,13 @@ TOWARD_CAMERA = 28  # px/frame downwards; an attack leaving faster than this com
 # Frames of 1/30 s, whatever the frame rate of the video
 RALLY_BREAK = 110  # frames without a touch after which anything before says little
 SERVE_PAUSE = 150  # frames; a serve rarely comes sooner after another touch, 100 was the shortest in the marked clips
+NET_AFTER = 8, 20  # frames from a serve to the net
 SERVE_FLIGHT = 60  # frames; the reception comes 16 to 38 after the serve in the marked clips
 FORGET = 400  # frames after which only the best story so far counts
 START, START_AT_SERVE = -3, -1.5  # a story should start at a serve
+ENDS = 1.75  # a rally mostly ends with the ball on the floor, so before a pause that is likelier
+UNTOUCHED = 90  # frames; no pass stays in the air this long, so the rally is over
+FOLLOWED, NOT_FOLLOWED = 1, -2  # something always happens after a reception, at least the ball lands
 TOUCH_BONUS = 1  # above 0 finds more touches and more false ones
 SETTINGS = Path(__file__).parents[1] / "models" / "rally.json"
 
@@ -37,6 +42,7 @@ def same_team_table():
     for kind, chance in SAME_TEAM.items():
         table[KINDS.index(kind)] = chance
     table[KINDS.index("set"), KINDS.index("bump")] = 0.15  # the attack between them was missed
+    table[RECEPTION, KINDS.index("attack")] = 0.3  # an overpass, mostly
     table[:, BLOCK] = 0.03
     table[:, SERVE] = 0.5
     return table
@@ -97,8 +103,11 @@ class Rally:
         if gap > RALLY_BREAK:
             score = np.full_like(self.order, -3.0)
             score[:, SERVE] = -0.7
+            score[RECEPTION] += NOT_FOLLOWED
+            score[LANDED] += ENDS
         else:
             score = self.order - 0.5 * ((np.log(gap) - self.gap_mean) / self.gap_spread) ** 2 - np.log(self.gap_spread / 0.8)
+            score[RECEPTION] += FOLLOWED
         if gap < SERVE_PAUSE:
             score[:, SERVE] -= 3
         return score
@@ -108,6 +117,7 @@ class Rally:
 
         reach: people near the ball, nearest first; side goes from 1 (surely near) to -1 (far).
         leaves, arrives: ball_tracking.travel after and before it; left out if unknown.
+        stopped, bounced: ball_tracking.stopped_or_bounced; left out if unknown.
         far_server: whether one of them is behind the far end line; left out if unknown.
         """
         kinds = len(KINDS)
@@ -134,12 +144,32 @@ class Rally:
         self.value.append(self.best[-1].max())
         self.came_from.append(came_from)
 
+    @staticmethod
+    def rallies(story, now):
+        """[(start, end, how), ...] of the rallies in this story [(frame, kind, team), ...]; no end while it is on.
+
+        how: "serve error", "floor", or "untouched" when it is not known where the ball went.
+        """
+        found = []
+        for i, (frame, kind, _) in enumerate(story):
+            before = story[i - 1] if i else None
+            if not before or kind == "serve" or frame - before[0] >= SERVE_PAUSE:
+                found.append([frame, None, None])
+            following = story[i + 1] if i + 1 < len(story) else (now, None, None)
+            if following[1] == "serve" or following[0] - frame >= UNTOUCHED:
+                served = kind in NO_TEAM and before and before[1] == "serve" and frame - before[0] <= SERVE_FLIGHT
+                found[-1][1:] = frame, "serve error" if served else "floor" if kind in NO_TEAM else "untouched"
+        return [tuple(rally) for rally in found]
+
     def story(self):
         """[(touch, kind, "near", "far" or None), ...]"""
         if not self.best:
             return []
-        i = int(np.argmax(self.value))
-        step = (i, *divmod(int(self.best[i].argmax()), 2))
+        ends = np.array(self.best)  # [touch, kind, side]: the story can end at any touch
+        over = [self.touches[-1]["frame"] - touch["frame"] > RALLY_BREAK for touch in self.touches]
+        ends[over, RECEPTION] += NOT_FOLLOWED
+        ends[np.ix_(over, LANDED)] += ENDS
+        step = tuple(map(int, np.unravel_index(ends.argmax(), ends.shape)))
         story = []
         while step:
             i, kind, side = step
@@ -156,8 +186,18 @@ class Rally:
             elif kind == "reception":
                 story[i] = (touch, "bump", team)
         # After a pause nothing counts until the next serve: the ball is only being passed back to the server
+        # Nor after a serve that hit the net or the floor
         rallies, playing = [], True
         for i, (touch, kind, team) in enumerate(story):
+            served = rallies[-1][0]["frame"] if playing and rallies and rallies[-1][1] == "serve" else None
+            if served is not None and kind != "serve":
+                net = next((t for t in self.touches if t.get("stopped") and NET_AFTER[0] <= t["frame"] - served <= NET_AFTER[1]
+                            and t["frame"] <= touch["frame"] - 7), None)
+                plays_on = i + 1 < len(story) and story[i + 1][1] in ("set", "attack")
+                if net or kind == "reception" and touch.get("bounced") and not plays_on:
+                    rallies.append((net, "other", None) if net else (touch, "floor", None))
+                    playing = False
+                    continue
             if kind in ("serve", "reception"):
                 playing = True
             elif i and touch["frame"] - story[i - 1][0]["frame"] >= SERVE_PAUSE:
