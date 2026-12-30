@@ -15,10 +15,12 @@ COURT = np.array([[0, 0], [9, 0], [9, 18], [0, 18]], dtype=np.float32)  # near-l
 SPOT = 3.25  # metres from the right sideline to the setter's spot
 ZONES = (1.25, 2.75, 4.5)  # metres from there that are still perfect, positive and neutral; the rest is poor
 POSITIVE = ("#", "+")
+TEAMS = {"near": "Team A", "far": "Team B"}  # by the side they start on
 # Usual height of a set and its spread, in metres
 # ponytail: matched by eye to 5 setters on the far side; finding their feet before the jump would replace the guess
 NEAR_SET, FAR_SET = (2.5, 0.25), (2.8, 0.15)
-LOW = 2.05  # metres; a pass this low at the setter is neutral at best, as it was in every hand-graded one
+BALL = 0.15  # metres; the middle of the ball is at least this far from the net
+LOW = 1.6  # metres; a pass this low at the setter is neutral at best; fits the grades given by hand best
 FPS = 30  # what a "frame" of time means everywhere, whatever the frame rate of the video
 DRAG = 0.01  # 1/m, slows the ball by this times its speed squared; fits passes from receivers with visible feet best
 STRAY = 9  # px; detections further than this from the flight are not the ball
@@ -62,8 +64,11 @@ def fly(starts, frames):
     return np.stack(path, 1)
 
 
-def fit_flight(matrix, points, frames, near, set_height, receiver=None, over=False):
-    """Flight that fits the ball's path [(frames since the reception, x, y)] best: (path in metres, errors in px)."""
+def fit_flight(matrix, points, frames, near, set_height, receiver=None, over=None):
+    """Flight that fits the ball's path [(frames since the reception, x, y)] best: (path in metres, errors in px).
+
+    over: whether it crossed the net, None if that is not known.
+    """
     when, seen = points[:, 0], points[:, 1:3]
     before = np.minimum(when.astype(int), frames - 1)
     part = (when - before)[:, None]
@@ -85,6 +90,9 @@ def fit_flight(matrix, points, frames, near, set_height, receiver=None, over=Fal
         from_net = (9 - path[..., 1]) if near else (path[..., 1] - 9)
         # Loosely, what any pass looks like. It matters when the ball was hardly seen
         where = [(from_net[:, 0] - 6) / 2.5] if receiver is None else list((path[:, 0, :2] - receiver).T / 0.5)
+        if over is not None:  # it can't stop at the net or go through it
+            past = np.maximum(BALL + from_net[:, -1], 0) if over else np.maximum(BALL - from_net, 0).max(1)
+            where.append(past / 0.15)
         likely = np.stack([(path[:, 0, 2] - 0.7) / (0.5 if near else 0.3), *where,
                            (from_net[:, -1] - net) / net_spread, (path[:, -1, 2] - usual) / spread,
                            (path[:, -1, 2] - 1.8) / 0.8], 1)
@@ -137,10 +145,15 @@ def grade(corners, frame_size, path, reception, following, side, receiver=None, 
     sure = False
     if len(points) < FEWEST:  # where the ball is at the next touch, if that is at the usual height
         _, *pixel = min(path, key=lambda p: abs(p[0] - frame))[:3]
-        flight = at_height(matrix, pixel, height[0] if height else 1)
+        usual = height[0] if height else 1
+        flight = at_height(matrix, pixel, usual)
+        if team == side:  # it can't be past the net, so it is higher or lower
+            places = [at_height(matrix, pixel, z) for z in np.arange(0.1, 4, 0.1)]
+            own = [place for place in places if (9 - place[0, 1] if near else place[0, 1] - 9) >= BALL]
+            flight = min(own, key=lambda place: abs(place[0, 2] - usual), default=flight)
     for feet in [] if len(points) < FEWEST else [None] if receiver is None else [receiver, None]:  # they may be someone else's
         flight, errors = fit_flight(matrix, points, frame - reception, near, height, feet,
-                                    over=bool(team) and team != side)
+                                    over=team != side if team else None)
         fitting = (errors < STRAY).sum()
         sure = bool(fitting >= max(FEWEST, FITTING * len(points)))
         if sure:
@@ -159,7 +172,7 @@ def grade(corners, frame_size, path, reception, following, side, receiver=None, 
     return mark, metres, flight, sure
 
 
-def per_player(receptions):
+def per_player(receptions, teams=TEAMS):
     """Rows for a table, most receptions first, from [(team, number or None, name, grade, whether that is sure), ...].
 
     A lost ball is "=", an overpass "/". Shares are of the graded receptions.
@@ -171,7 +184,7 @@ def per_player(receptions):
     for (team, number), seen in sorted(players.items(), key=lambda p: (p[0][0] != "near", p[0][1] is None, -len(p[1]), p[0][1] or 0)):
         marks = [mark for _, mark, _ in seen if mark]
         share = lambda good: f"{sum(mark in good for mark in marks) / len(marks):.0%}" if marks else ""
-        rows.append({"team": team, "number": number or "unknown", "name": seen[0][0], "receptions": len(seen),
+        rows.append({"team": teams[team], "number": number or "unknown", "name": seen[0][0], "receptions": len(seen),
                      "positive": share(POSITIVE), "perfect": share("#"), **{mark: marks.count(mark) for mark in "#+!-/="},
                      "unsure": sum(not sure for _, _, sure in seen)})
     return rows

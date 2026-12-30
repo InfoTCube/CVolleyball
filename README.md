@@ -19,19 +19,21 @@ Goal of this program is to automate the technical assessment of volleyball recep
 
 ## ✅ What works now
 - **Ball tracking in real time on a laptop:** 25 to 34 FPS on 1080p video, using the graphics built into the processor (Ryzen 5 PRO 4650U). A 3-minute match played at 30 FPS with the live view open.
-- **Live reception view:** 1.1 s behind the video, it shows the pass in the air, where it lands between the zones, its grade and distance, and all grades so far for each side.
+- **Live reception view:** 1.1 s behind the video, it shows the pass in the air, where it lands between the zones, its grade and distance, and all grades so far for each team.
 - **Touch counting:** each rally starts at the serve, then every touch and bounce is counted.
 - **Touch types:** serve, reception, set, attack, bump, block and floor.
 - **Who touched it:** the player at the ball is found with one zoomed-in look per touch.
 - **Who received:** looked for again in 9 pictures around the touch, as blockers often hide them, and marked with a ring. In the marked clips someone was found in 15 of 18 receptions on the near side and 15 of 24 on the far side; by eye most of them are right.
 - **Shirt numbers of near-side receivers:** the receiver is followed from 1 second before the touch to 3 seconds after it, and the number is shown once the readings add up to a clear one. No squad list needed. On 19 videos 12 of 25 were read right and 2 wrong, both because the wrong player was picked; the limits were chosen on these videos, so expect less on new ones. Not on the far side, where even a person could tell only 9 of 28.
-- **Statistics per player:** how many receptions each number had and how good they were, printed at the end and saved as `video.players.csv`. Receptions without a clear number are counted as unknown. Teams are followed when they change ends, by the shirts of the near team at each serve, so a whole match gets one table; each team is called by the side it started on. In pictures from six matches (21 changes) the side was right in nearly all, except in one match when there were only 40 pictures of it: too few to be sure, so no change was reported.
+- **Statistics per player:** how many receptions each number had and how good they were, shown at the end and saved as `video.players.csv`. Receptions without a clear number are counted as unknown. Teams are followed when they change ends, by the shirts of the near team in each rally, so a whole match gets one table; the teams are called A (near side at the start) and B, or by the names given with `--teams`. In pictures from six matches (21 changes) the side was right in nearly all, except in one match when there were only 40 pictures of it: too few to be sure, so no change was reported.
 - **End of a rally:** when the ball lands or dies in the net, or nobody has touched it for 3 seconds. Serve errors are recognised about half the time. The side that serves next won it, so the last rally of a set or video has no winner, and if a whole rally was missed the one before it can get the wrong one.
 - **Which team:** near or far side, from where the player stands relative to the net. Needs the court corners (`--court`).
-- **Reception grades:** `#` perfect, `+` positive, `!` neutral, `-` poor, `/` over the net, `=` point lost. Every reception found gets a grade; a `?` marks a best guess, when the ball was not seen well enough. A summary for each side is printed at the end. Needs the court corners.
+- **Reception grades:** `#` perfect, `+` positive, `!` neutral, `-` poor, `/` over the net, `=` point lost. Every reception found gets a grade; a `?` marks a best guess, when the ball was not seen well enough. A summary for each team is printed at the end. Needs the court corners.
 - **Difficult footage:** handles the ball leaving the picture, spare balls held by ball kids, and interlaced video.
 
 **A fair test**, on 19 videos (17 minutes) that none of the rules were tuned on, checked by hand: 53 of 56 receptions found, with 8 false ones, 6 of them marked as unsure. Of the 35 grades the program was sure about, 31 agree on positive or not and 26 are the same; of its 18 guesses (`?`), 10 and 8. All 3 missed receptions were lost balls (`=`). After fixes made on these same videos, 4 false ones are left. Only rallies in which the program found at least the serve were checked, so it may miss a few more. Frames from some of these videos may have been used to train the ball model.
+
+**A full match**, four sets watched live and every reception judged by hand: 142 of 158 receptions found, with 10 false ones, and all three changes of ends noticed, one of them two rallies late. Of the 142 grades, 83 were the same as the viewer's and 111 agreed on positive or not; grading by eye is subjective too. After fixes made on this match, replayed on 134 of these receptions, 85 grades are the same (76 before) and 120 agree on positive or not (108 before). The number of the receiver is still unknown for about two in three receptions.
 
 **Accuracy on the marked clips**, measured before the latest rules, on 297 hand-marked touches and bounces in 19 clips, each clip judged by touch settings learned only from the other 18: 204 found with 10 false alarms, 173 of those 204 with the right type, and 184 of 189 on the right side of the net. It found 49 of 54 serves with 3 false ones, and 36 of 42 receptions with 5 false ones. This is with the graphics chip. The rules on top of those settings were chosen on these same clips. Expect less in a new gym: in the last test on three gyms the program had never seen, several versions ago, it found 40 of 55 with 8 false alarms.
 
@@ -70,7 +72,22 @@ Run the main analysis script, specifying the path to your volleyball video.
 ```bash
 python src/ball_tracking.py path/to/video.mp4
 ```
-Options: `-o out.mp4` saves the annotated video, `--court` lets you click the 4 court corners (saved next to the video, needed to tell the teams apart and to grade receptions), `--no-show` runs without a window. `--setter 3.25` sets the setter's spot, in metres from the right sideline, and `--zones 1.25 2.75 4.5` how far from it a pass is still perfect, positive and neutral. To show names, put them in `video.players.json` next to `video.mp4`: `{"near": {"9": "Ngapeth"}, "far": {}}`. `--fps 50` sets the frame rate if the file states a wrong one. On Windows the models run on the graphics chip if it is fast enough, together with a second ball model, [VballNet](https://github.com/asigatchov/fast-volleyball-tracking-inference), which looks at 9 frames at once and helps out when the ball is lost. Otherwise only our own model runs, on the processor. The first run converts the models, which takes a moment.
+Options: `-o out.mp4` saves the annotated video, `--court` lets you click the 4 court corners (saved next to the video, needed to tell the teams apart and to grade receptions), `--no-show` runs without a window. `--setter 3.25` sets the setter's spot, in metres from the right sideline, and `--zones 1.25 2.75 4.5` how far from it a pass is still perfect, positive and neutral. To show names, put them in `video.players.json` next to `video.mp4`: `{"near": {"9": "Ngapeth"}, "far": {}}`. `--teams Warszawa Rzeszów` names the teams, the near one at the start first. `--start 600` skips the first 600 seconds. `--fps 50` sets the frame rate if the file states a wrong one. On Windows the models run on the graphics chip if it is fast enough, together with a second ball model, [VballNet](https://github.com/asigatchov/fast-volleyball-tracking-inference), which looks at 9 frames at once and helps out when the ball is lost. Otherwise only our own model runs, on the processor. The first run converts the models, which takes a moment.
+
+### Correcting the grades while watching
+The keys are always shown under the picture. They are about the last reception on the screen:
+
+| Key | Meaning |
+|---|---|
+| `y` | the grade is right |
+| `1` to `6` | the right grade: `#` `+` `!` `-` `/` `=` |
+| `0` | it was no reception |
+| `m` | a reception was missed; then `1` to `6` to grade it |
+| `u` | undo |
+| `b` | back to the reception before, up to 90 seconds |
+| `p`, `q` | pause, quit |
+
+Corrections are used in the statistics per player and saved as `video.marks.json`, so they are still there the next time the video is run. Missed receptions are only saved, they are not in the statistics yet.
 
 ### Improving ball detection
 ```bash
@@ -97,13 +114,14 @@ Most important first. Frame numbers are from the hand-marked clips.
 2. **Missed attacks and serves:** gentle hits barely bend the ball's path, and a serve straight at the camera hardly moves sideways, so some are found about 10 frames late.
 3. **Lost ball:** some fast attacks are missed because the ball is not detected (Poznań 688 and 692). More labelled frames of fast balls near the net should help.
 4. **Shirt numbers:** about half of the near-side numbers are still not shown, often because two players go for the same ball and it is not clear who received. Where the arms are could tell. On the far side the net and blockers cover the numbers. For touches other than receptions the player can still be the wrong one.
-5. **Change of ends:** only noticed if the teams' shirts look clearly different, sometimes a rally too early, and live only after a few rallies, so until then names can be from the wrong team.
-6. **Overhand or underhand:** a high bump can be called a set (Radom 392, Poznań 639). Seeing the arms (pose detection) would settle it.
-7. **End of a rally:** the ball landing is seen in only about a third of the cases; otherwise the rally ends when nobody touches it any more.
-8. **Court corners:** have to be clicked once per video.
-9. **Other formats:** the limits are in pixels, so only 1080p from behind the court works well. Below about 20 FPS there are too few frames to find touches.
-10. **Reception grades on the far side:** the low camera makes the distance from the net uncertain there, by up to about a metre, so a grade can be one step off.
-11. **More marked rallies:** 19 clips are few to learn from, especially blocks.
+5. **Lost receptions and overpasses:** in the full match half of the 16 missed receptions were lost balls (`=`), and most overpasses (`/`) got another grade.
+6. **Change of ends:** only noticed if the teams' shirts look clearly different, sometimes a rally too early, and live only after a few rallies, so until then names can be from the wrong team.
+7. **Overhand or underhand:** a high bump can be called a set (Radom 392, Poznań 639). Seeing the arms (pose detection) would settle it.
+8. **End of a rally:** the ball landing is seen in only about a third of the cases; otherwise the rally ends when nobody touches it any more.
+9. **Court corners:** have to be clicked once per video.
+10. **Other formats:** the limits are in pixels, so only 1080p from behind the court works well. Below about 20 FPS there are too few frames to find touches.
+11. **Reception grades on the far side:** the low camera makes the distance from the net uncertain there, by up to about a metre, so a grade can be one step off.
+12. **More marked rallies:** 19 clips are few to learn from, especially blocks.
 
 ## 🔮 Next
 - Match reports.

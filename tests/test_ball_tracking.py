@@ -8,6 +8,7 @@ sys.path.insert(0, str(Path(__file__).parents[1] / "src"))
 import ball_tracking
 from ball_tracking import BallTracker, ball_height, bounced_straight, contact, court_position, ends_changed, find_receiver, hidden_touch, is_serve, kink_and_turn, order_corners, side_of, stopped_or_bounced, stripes, strongest, travel
 from rally import KINDS, Rally
+from reception import per_player
 
 ball_tracking.load_model = lambda path: None  # these checks don't need the models
 ball_tracking.load_helper = lambda: None
@@ -137,6 +138,28 @@ def test_ends_changed():
     assert ends_changed([light] * 9 + [odd, []] + [light] * 9 + [dark] * 20 + [light] * 6) == [False] * 20 + [True] * 20 + [False] * 6
     assert not any(ends_changed([light] * 9 + [rally(90, 95, 60)] * 9))  # a little darker is not another team
     assert ends_changed([light, dark]) == [False, False] and ends_changed([]) == []
+
+
+def test_mark():
+    class Known:
+        done = lambda self: True
+        result = lambda self: ("+", None, None, True)
+    tracker = BallTracker()
+    tracker.story = [(100, "serve", "far"), (125, "reception", "near"), (400, "serve", "far"), (425, "reception", "near")]
+    tracker.receptions = {125: ("near", Known()), 425: ("near", Known())}
+    assert tracker.mark("3", 50) is None  # nothing seen yet
+    tracker.mark("3", 200)  # the later one is known already, but not on the screen
+    tracker.mark("y", 200)
+    tracker.mark("4", 200)  # changed their mind
+    tracker.mark("0", 500)
+    tracker.mark("m", 700)
+    tracker.mark("6", 720)
+    assert tracker.marked == [(125, "+", "-"), (425, "+", "no reception"), (700, None, "=")]
+    tracker.mark("u", 720)
+    tracker.mark("5", 300)  # gone back to the first one
+    tracker.mark("4", 300)
+    assert sorted(tracker.marked) == [(125, "+", "-"), (425, "+", "no reception")] and tracker.verdict(500) == "no reception"
+    assert [(row["-"], row["receptions"]) for row in per_player(tracker.received())] == [(1, 1)]
 
 
 def test_rallies():
@@ -299,6 +322,11 @@ def test_rally():
     assert rally_of((10, ["serve"], 1, 25, 0, False))[0][1:] == ("serve", "near")
     # a long break between rallies doesn't wipe out the ones before it
     assert [touch[0] for touch in rally_of(serve, reception, (2000, ["serve"], 0), (2025, ["reception", "bump"], 1))] == [10, 35, 2000, 2025]
+    # a rally mostly ends on the floor, but this ball was received so badly that it flew away
+    unsure, later = ["floor", "reception"], (2000, ["serve"], 0)
+    assert rally_of(serve, (35, unsure, 1), later)[1] == (35, "reception", "near")
+    assert rally_of(serve, (35, ["floor"], 1), later)[1][1] == "floor"
+    assert rally_of((10, ["attack"], 0), (35, unsure, 1), later)[:2] == [(10, "serve", "far"), (35, "reception", "near")]
     # later touches settle an unclear one
     assert rally_of(serve, (35, ["set", "reception"], 1), (80, ["set"], 1))[1][1] == "reception"
 
@@ -358,6 +386,7 @@ if __name__ == "__main__":
     test_hidden_touch()
     test_rallies()
     test_ends_changed()
+    test_mark()
     test_bounced_straight()
     test_stopped_or_bounced()
     test_rally()

@@ -31,7 +31,7 @@ def test_camera():
 def test_grade():
     size = (1920, 1080)
     for end, expected in [((6, 8.5, 2.5), "#"), ((4.2, 8, 2.5), "+"), ((3, 7, 2.5), "!"), ((3, 3.5, 2.5), "-"),
-                          ((6, 8.5, 1.5), "!")]:  # at the spot, but too low
+                          ((6, 8.5, 1.2), "!")]:  # at the spot, but too low
         path = flight((4, 3, 0.7), end, 40)
         path[10] = (110, 50, 50, 20)  # another ball
         got, metres, _, sure = grade(CORNERS, size, path, 100, (140, "set", "near"), "near")
@@ -61,7 +61,7 @@ def test_per_player():
     rows = per_player([("far", None, "", "#", True), ("near", 7, "Nowak", "#", True), ("near", 9, "", "-", True),
                        ("near", 7, "Nowak", "=", False), ("near", None, "", None, False)])
     assert [(r["team"], r["number"], r["receptions"]) for r in rows] == [
-        ("near", 7, 2), ("near", 9, 1), ("near", "unknown", 1), ("far", "unknown", 1)]
+        ("Team A", 7, 2), ("Team A", 9, 1), ("Team A", "unknown", 1), ("Team B", "unknown", 1)]
     assert (rows[0]["positive"], rows[0]["="], rows[0]["unsure"], rows[2]["positive"]) == ("50%", 1, 1, "")
 
 

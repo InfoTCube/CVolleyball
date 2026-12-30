@@ -3,14 +3,14 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from reception import POSITIVE, camera_matrix, to_pixels
+from reception import POSITIVE, TEAMS, camera_matrix, per_player, to_pixels
 
 GRADES = {"#": ("Perfect", (52, 211, 120)), "+": ("Positive", (250, 204, 60)), "!": ("Neutral", (251, 146, 60)),
           "-": ("Poor", (248, 92, 92)), "/": ("Overpass", (178, 130, 255)), "=": ("Lost", (248, 92, 92))}  # RGB
 WHITE, DIM, DARK = (255, 255, 255), (160, 170, 185), (13, 18, 28)
 ZOOM = 0.7  # of the cards at the bottom left, drawn at full size
 GRADE_PLACE, PLAYER_PLACE = (40, 879), (586, 879)
-SERVED, PENDING, FLIGHT, CARD = 45, 115, 60, 150  # 1/30 s; how long each stays in the picture
+SERVED, LOST_SEEN, PENDING, FLIGHT, CARD = 45, 60, 115, 60, 150  # 1/30 s; how long each stays in the picture
 
 
 def font(size, bold=True):
@@ -18,6 +18,13 @@ def font(size, bold=True):
         return ImageFont.truetype("segoeuib.ttf" if bold else "seguisb.ttf", size)
     except OSError:  # not on Windows
         return ImageFont.load_default(size)
+
+
+def fitting(draw, text, size, width):
+    """The biggest bold font up to this size in which the text is not wider than this."""
+    while size > 8 and draw.textlength(text, font=font(size)) > width:
+        size -= 2
+    return font(size)
 
 
 class Overlay:
@@ -49,7 +56,8 @@ class Overlay:
         graded = {}  # reception: (team, what grade gave, frames since the next touch); only what is known by now
         for reception, (team, result) in sorted(tracker.receptions.items()):
             following = next((touch[0] for touch in touches if touch[0] > reception), now + 1)
-            following = min(following, reception + PENDING)  # nobody reached it
+            lost = result.done() and result.result()[0] == "="
+            following = min(following, reception + (LOST_SEEN if lost else PENDING))  # nobody reached it
             if following <= now and result.done():
                 graded[reception] = team, result.result(), now - following
 
@@ -80,8 +88,10 @@ class Overlay:
         for (reception, team), box in tracker.receivers.items():
             if -4 <= now - reception <= 12 and (reception, "reception", team) in touches and box.done() and box.result():
                 self.draw_receiver(frame, box.result())
-        marks = tuple(tuple(result[::3] for team, result, _ in graded.values() if team == side) for side in ("near", "far"))
-        self.paste(frame, (40, 40), marks, (900, 164), self.paint_marks)
+        marks = {team: () for team in TEAMS}
+        for reception, (side, result, _) in graded.items():
+            marks[tracker.team_at(reception, side)] += result[::3],
+        self.paste(frame, (40, 40), (*tracker.team_names.values(), *marks.values(), tracker.team_at(now, "near")), (1020, 164), self.paint_marks)
         return frame
 
     def draw_ball(self, frame, now, since, moving):
@@ -124,16 +134,18 @@ class Overlay:
         for size, fill in ((1.3, (255, 255, 255)), (1, colour)):
             cv2.ellipse(frame, floor, (int(20 * size * scale), int(8 * size * scale)), 0, 0, 360, fill, -1, cv2.LINE_AA)
 
-    def paint_marks(self, draw, *sides):
-        for y, side, marks in zip((46, 118), ("near", "far"), sides):
+    def paint_marks(self, draw, first_name, second_name, first, second, near):
+        """The last receptions of each team, and the side it is on now."""
+        for y, team, name, marks in zip((46, 118), TEAMS, (first_name, second_name), (first, second)):
             known = [mark for mark, _ in marks if mark]
-            draw.text((26, y), f"{side.capitalize()} side", font=font(30, False), fill=WHITE, anchor="lm")
+            draw.text((26, y), name, font=fitting(draw, name, 28, 190), fill=WHITE, anchor="lm")
+            draw.text((228, y + 1), "near" if team == near else "far", font=font(20, False), fill=DIM, anchor="lm")
             for i, (mark, sure) in enumerate(marks[-7:]):
-                x = 170 + i * 66
+                x = 290 + i * 66
                 self.paint_mark(draw, (x, y - 28, x + 56, y + 28), mark, sure)
             if known:
                 share = sum(mark in POSITIVE for mark in known) / len(known)
-                draw.text((874, y), f"{share:.0%} positive", font=font(28), fill=WHITE, anchor="rm")
+                draw.text((994, y), f"{share:.0%} positive", font=font(28), fill=WHITE, anchor="rm")
 
     def paint_mark(self, draw, box, mark, sure):
         """A filled tile, or only its edge and a question mark for a guess."""
@@ -165,10 +177,7 @@ class Overlay:
         draw.polygon(shirt, fill=(238, 242, 248))
         draw.line([*shirt, shirt[0]], fill=(238, 242, 248), width=10, joint="curve")
         draw.text((140, 102), str(number), font=font(82), fill=DARK, anchor="mm")
-        size = 36
-        while name and draw.textlength(name, font=font(size)) > 250:
-            size -= 2
-        draw.text((140, 198), name or "Received", font=font(size, bool(name)), fill=WHITE if name else DIM, anchor="mm")
+        draw.text((140, 198), name or "Received", font=fitting(draw, name, 36, 250) if name else font(36, False), fill=WHITE if name else DIM, anchor="mm")
 
     def paint_court(self, draw, team, mark, flight):
         """The receiving half from above, facing the same way as the video."""
@@ -194,3 +203,29 @@ class Overlay:
             draw.line(points, fill=WHITE, width=4)
         x, y = points[-1]
         draw.ellipse((x - 11, y - 11, x + 11, y + 11), fill=GRADES[mark][1], outline=WHITE, width=3)
+
+
+def table_picture(received, teams=TEAMS):
+    """What each player of both teams received, for the end of a match; received is as for per_player."""
+    image = Image.new("RGB", (1280, 720), DARK)
+    draw = ImageDraw.Draw(image)
+    draw.text((40, 44), "Receptions", font=font(36), fill=WHITE, anchor="lm")
+    draw.text((1240, 46), "Press any key to close", font=font(18, False), fill=DIM, anchor="rm")
+    for left, (side, team) in zip((40, 660), teams.items()):
+        own = [row for row in received if row[0] == side]
+        together = [{**row, "number": "All"} for row in per_player([(side, 0, "", *row[3:]) for row in own])]
+        draw.text((left, 104), team, font=fitting(draw, team, 28, 580), fill=WHITE, anchor="lm")
+        columns = [("receptions", 220, "Total"), ("positive", 290, "Positive"), ("perfect", 365, "Perfect")]
+        columns += [(mark, 415 + 33 * i, mark) for i, mark in enumerate(GRADES)]
+        for key, x, title in columns:
+            draw.text((left + x, 146), title, font=font(20 if key in GRADES else 15), fill=GRADES[key][1] if key in GRADES else DIM, anchor="mm")
+        # ponytail: room for 13 players a team, the ones with the fewest receptions are left out
+        players = per_player(own)
+        for y, row in zip(range(180, 720, 36), together + players[:13]):
+            if row["number"] == "All":
+                draw.rounded_rectangle((left - 10, y - 17, left + 595, y + 17), 8, fill=(38, 52, 72))
+            name = f"{row['number']}  {row['name']}" if row["name"] else str(row["number"]).capitalize()
+            draw.text((left, y), name, font=fitting(draw, name, 20, 185), fill=WHITE, anchor="lm")
+            for key, x, _ in columns:
+                draw.text((left + x, y), str(row[key] or "·"), font=font(18, False), fill=WHITE if row[key] else DIM, anchor="mm")
+    return np.asarray(image)[..., ::-1].copy()

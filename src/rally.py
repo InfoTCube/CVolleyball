@@ -34,6 +34,7 @@ START, START_AT_SERVE = -3, -1.5  # a story should start at a serve
 ENDS = 1.75  # a rally mostly ends with the ball on the floor, so before a pause that is likelier
 UNTOUCHED = 90  # frames; no pass stays in the air this long, so the rally is over
 FOLLOWED, NOT_FOLLOWED = 1, -2  # something always happens after a reception, at least the ball lands
+CLEARLY = 1  # a ball that ends a rally was received, not just landed, if that fits this much better; less took serves into the net
 TOUCH_BONUS = 1  # above 0 finds more touches and more false ones
 SETTINGS = Path(__file__).parents[1] / "models" / "rally.json"
 
@@ -189,6 +190,25 @@ class Rally:
                 story[i] = (touch, "reception" if served and kind == "reception" or unseen_serve else "bump", team)
             elif kind == "reception":
                 story[i] = (touch, "bump", team)
+        # A lost reception ends on the floor too, so there only the touch itself can tell which of the two it was
+        for i, (touch, kind, team) in enumerate(story):
+            following, after, _ = story[i + 1] if i + 1 < len(story) else (None, "floor", None)
+            if kind == "floor" and touch["reach"] and not touch.get("bounced") and (after == "floor" or following["frame"] - touch["frame"] >= UNTOUCHED):
+                before, kind_before, server = story[i - 1] if i else (None, None, None)
+                pause = touch["frame"] - before["frame"] if before else np.inf
+                own = self.own_score(touch)
+                # No rally starts with an attack, so that was the serve
+                first = i < 2 or before and before["frame"] - story[i - 2][0]["frame"] >= SERVE_PAUSE
+                if (kind_before == "serve" or kind_before == "attack" and first) and pause <= SERVE_FLIGHT:
+                    side = 1 - SIDES.index(server)
+                elif pause >= SERVE_PAUSE:
+                    side = int((own[RECEPTION] - 99 * ~self.flew_in(touch)).argmax())
+                else:
+                    continue
+                if own[RECEPTION, side] > own[LANDED[0], side] + CLEARLY:
+                    story[i] = (touch, "reception", SIDES[side])
+                    if kind_before == "attack" and pause <= SERVE_FLIGHT:
+                        story[i - 1] = (before, "serve", server)
         # After a pause nothing counts until the next serve: the ball is only being passed back to the server
         # Nor after a serve that hit the net or the floor
         rallies, playing = [], True

@@ -36,3 +36,4 @@ models/yolo11n*.onnx
 
 # Results
 *.players.csv
+*.marks.json

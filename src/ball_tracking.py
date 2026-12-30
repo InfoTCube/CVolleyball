@@ -16,9 +16,9 @@ import numpy as np
 from ultralytics import YOLO
 
 from models import HELPER_FRAMES, MODEL_SIZE, load_helper, load_model, onnxruntime
-from overlay import Overlay
-from rally import Rally
-from reception import FPS, SPOT, ZONES, grade, per_player, summary
+from overlay import Overlay, table_picture
+from rally import SERVE_FLIGHT, Rally
+from reception import FPS, SPOT, TEAMS, ZONES, grade, per_player, summary
 from shirts import UPPER, Follower, NumberReader
 
 # Possible touches; rally.py decides which are real
@@ -41,6 +41,9 @@ LOOKS = range(-8, 9, 2)  # frames from a reception to look for its player
 WINDOW = "CVolleyball"
 LOGO = Path(__file__).parents[1] / "CVolleyball.jpeg"
 LOGO_TIME = 2  # seconds at the start of a saved video
+GRADE_KEYS = dict(zip("123456", "#+!-/="))  # in the live view, for the last reception
+KEYS = "Y right   1 #   2 +   3 !   4 -   5 /   6 =   0 no reception   M missed one   U undo   B back   P pause   Q quit"
+REPLAY = 90  # seconds that can be seen again
 FADE = 1  # seconds in which it disappears into the first pictures
 MISSING = 2  # frames without the ball before the helper is asked, which takes as long as 4 pictures
 HELPER_WEIGHT = 0.3  # of its less exact positions, when timing a touch
@@ -469,10 +472,12 @@ class BallTracker:
         self.receptions = {}  # frame: (team, a future of what grade gives)
         self.grading = ThreadPoolExecutor(1)  # takes up to a second or two, so off the main loop
         self.graded = {}  # what has been graded already
+        self.marked = []  # [(frame, what the program said, what the viewer said), ...], see mark
         self.receivers = {}  # (frame, team) of a reception: a future of the player's box or None
         self.numbers = {}  # the same: a Follower, whose number is None until it is clear
         self.kept = deque(maxlen=KEPT[1])  # (time, copy of the image), as the others are drawn on
         self.names = {}  # {"near": {"9": "Ngapeth", ...}, "far": {...}}, if known; by the side a team starts on
+        self.team_names = TEAMS
         self.names_at = {}  # (frame, side) of a reception: the names of the team there
         self.number_reader = NumberReader() if onnxruntime else None
         self.looking = ThreadPoolExecutor(1)
@@ -480,8 +485,9 @@ class BallTracker:
         self.story = []  # (frame, type, team) of each touch
         # Shirt colours seen on each side of the net; short, so it follows a change of ends
         self.shirts = {"near": deque(maxlen=100), "far": deque(maxlen=100)}
-        self.near_shirts = []  # (frame, colours of the near team) at each serve, to notice a change of ends
-        self.looked = -np.inf  # time of the last serve at which the whole near team was looked at
+        self.near_shirts = []  # (frame, colours of the near team) at each serve or reception, to notice a change of ends
+        self.ends = []  # [(frame of a serve or reception, whether the teams have changed ends by then), ...]
+        self.looked = -np.inf  # time of the last serve or reception at which the whole near team was looked at
         self.frames = deque(maxlen=DELAY + 1)  # (time, image); touches are judged 19 frames late
         
         # Ball tracking
@@ -831,7 +837,8 @@ class BallTracker:
 
     def find_receivers(self):
         for frame, kind, team in self.story:
-            if kind == "serve" and self.court_corners and frame > self.looked + FPS:
+            # Some serves are only known when their picture is gone, but then the reception will do
+            if kind in ("serve", "reception") and self.court_corners and frame > self.looked + SERVE_FLIGHT:
                 image = next((image for time, image in self.frames if abs(time - frame) <= self.tick / 2), None)
                 if image is not None:
                     self.looked = frame
@@ -861,6 +868,7 @@ class BallTracker:
                 if whole and -0.5 < x < 9.5 and 0 < y < 7.5 and all(dist(box[:2], other[:2]) > 40 for other in found):
                     found.append(box)
         self.near_shirts.append((frame, [shirt_colour(image, box) for box in found]))
+        self.ends = list(zip([frame for frame, _ in self.near_shirts], ends_changed([colours for _, colours in self.near_shirts])))
 
     def look_again(self, crops, x, y, team):
         sightings = []
@@ -905,26 +913,60 @@ class BallTracker:
             if min(shirt.shape[:2]) > 20:
                 follower.read(later, shirt)
 
-    def swapped(self):
-        """[(frame of a serve, whether the teams have changed ends by then), ...]"""
-        shirts = list(self.near_shirts)
-        return list(zip([frame for frame, _ in shirts], ends_changed([colours for _, colours in shirts])))
-
     def team_at(self, frame, side):
         """The team on this side then, called by the side it started on."""
-        swapped = next((now for start, now in reversed(self.swapped()) if start <= frame + 1), False)
+        swapped = next((now for start, now in reversed(self.ends) if start <= frame + SERVE_FLIGHT), False)
         return {"near": "far", "far": "near"}[side] if swapped else side
 
-    def player_stats(self):
-        """What each player received; call after finish."""
-        rows = []
+    def last_seen(self, shown):
+        """(frame, whether the viewer added it) of the last reception by this time, or None."""
+        seen = [(f, False) for f, kind, _ in list(self.story) if kind == "reception"] + [(f, True) for f, said, _ in self.marked if not said]
+        return max((one for one in seen if one[0] <= shown), default=None)
+
+    def verdict(self, shown):
+        """What the viewer said about it, or None."""
+        last = self.last_seen(shown)
+        return next((right for frame, _, right in self.marked if last and frame == last[0]), None)
+
+    def mark(self, key, shown):
+        """The viewer judges the last reception seen by this time. Returns a line saying what was noted, or None.
+
+        1 to 6 give the right grade, y says the program is right, 0 that it was no reception,
+        m that one was missed just now, which can be graded next, and u takes back what was said.
+        """
+        if key == "m":
+            self.marked.append((shown, None, "missed"))
+            return "Missed reception noted, 1-6 to grade it, U to undo"
+        if not (last := self.last_seen(shown)):
+            return None
+        frame, added = last
+        others = [old for old in self.marked if old[0] != frame]
+        if key == "u":
+            undone, self.marked = len(others) < len(self.marked), others
+            return "Undone, not judged now" if undone else "Nothing to undo for this one"
+        said = self.receptions[frame][1] if frame in self.receptions else None
+        said = said.result()[0] if said and said.done() else None
+        right = GRADE_KEYS.get(key) or (None if added else {"0": "no reception", "y": said}.get(key))
+        if right is None:
+            return "You added this one: 1-6 to grade it, U to undo" if added else "No grade to confirm yet"
+        self.marked = others + [(frame, None if added else said or "none", right)]
+        if added:
+            return f"Missed reception noted as {right}"
+        return f"Noted: {said} is right" if right == said else f"Noted: {right} instead of {said or 'no grade'}"
+
+    def received(self):
+        """[(team, number or None, name, grade, whether that is sure), ...] of all receptions, with the viewer's corrections."""
+        rows, judged = [], {frame: right for frame, said, right in self.marked if said}
         for frame, (side, result) in sorted(self.receptions.items()):
+            if judged.get(frame) == "no reception":
+                continue
             follower = self.numbers.get((frame, side))
             number = follower and follower.number
             mark, _, _, sure = result.result()
+            mark, sure = judged.get(frame, mark), sure or frame in judged
             team = self.team_at(frame, side)
             rows.append((team, number, self.names.get(team, {}).get(str(number), ""), mark, sure))
-        return per_player(rows)
+        return rows
 
     def grade_receptions(self):
         """Grade each reception by where the next touch is; again if the story has changed."""
@@ -1055,7 +1097,7 @@ class BallTracker:
             if len(self.frames) == self.frames.maxlen:
                 number, image = self.frames.popleft()  # not looked at any more, so it can be drawn on
                 known = SimpleNamespace(**{**vars(self), "path": list(self.path), "receptions": dict(self.receptions),
-                                           "receivers": dict(self.receivers), "numbers": dict(self.numbers)})
+                                           "receivers": dict(self.receivers), "numbers": dict(self.numbers), "team_at": self.team_at})
                 drawn = drawing.submit(draw, known, image, number)
         if drawn:
             yield drawn.result()
@@ -1064,7 +1106,7 @@ class BallTracker:
         for number, image in self.frames:
             yield overlay.draw(image, number)
     
-    def run_tracking(self, video_path, output_path=None, show=True, pick_corners=False, fps=None):
+    def run_tracking(self, video_path, output_path=None, show=True, pick_corners=False, fps=None, skip=0):
         """Uruchom śledzenie piłki na wideo"""
         # 2 decoder threads: the default takes cores away from the model
         cap = cv2.VideoCapture(video_path, cv2.CAP_FFMPEG, [cv2.CAP_PROP_N_THREADS, 2])
@@ -1088,6 +1130,10 @@ class BallTracker:
         print("  'r' - reset tracking")
         print("  's' - save frame")
         print("  '+'/- - increase/decrease confidence threshold")
+        print("  For the last reception, saved next to the video:")
+        print("  1 to 6 - the right grade: 1 #  2 +  3 !  4 -  5 /  6 =")
+        print("  'y' - the program is right, '0' - it was no reception, 'm' - one was missed")
+        print(f"  'u' - undo, 'b' - back to the reception before, up to {REPLAY} seconds")
         
         if pick_corners:
             ret, first = cap.read()
@@ -1101,6 +1147,9 @@ class BallTracker:
             self.names = json.loads(names.read_text(encoding="utf-8"))
 
         frames = self.watch(cap, fps)
+        if skip:
+            self.frame_count = round(skip * (fps or cap.get(cv2.CAP_PROP_FPS)) / self.step)
+            cap.set(cv2.CAP_PROP_POS_FRAMES, self.frame_count * self.step)
         shown_fps = FPS / self.tick
         if self.step > 1:
             print(f"Using 1 of every {self.step} frames, {shown_fps:.1f} per second")
@@ -1113,21 +1162,45 @@ class BallTracker:
             for _ in range(round(LOGO_TIME * shown_fps)):
                 writer.submit(out.write, title)
         
+        marks_file = Path(video_path).with_suffix(".marks.json")
+        if marks_file.exists():
+            self.marked = [(mark["frame"] / self.step * self.tick, mark["program"], mark["right"]) for mark in json.loads(marks_file.read_text())]
+
         paused = False
         pictures = self.pictures(frames)
         tracking = ThreadPoolExecutor(1)  # works on the next picture while this one is shown
         upcoming = tracking.submit(next, pictures, None)
         paused_time = 0
+        pictures_shown, note, note_until = self.frame_count, None, 0
+        replay = deque(maxlen=round(REPLAY * shown_fps))  # the last pictures as shown, as JPEG
+        behind = 0  # how many pictures ago the one on the screen was new
+
+        def show_picture():
+            small = cv2.imdecode(replay[-1 - behind], cv2.IMREAD_COLOR)
+            noted = note and time.perf_counter() < note_until
+            bar = np.full((32, small.shape[1], 3), (40, 90, 30) if noted else (90, 50, 20) if behind else (28, 18, 13), np.uint8)
+            cv2.putText(bar, note if noted else KEYS, (12, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1, cv2.LINE_AA)
+            state = f"{'AGAIN   ' if behind else ''}you: {self.verdict((pictures_shown - 1 - behind) * self.tick) or 'not judged'}"
+            cv2.putText(bar, state, (small.shape[1] - 250, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (120, 230, 255), 1, cv2.LINE_AA)
+            cv2.imshow(WINDOW, np.vstack([small, bar]))
+
         due = 0  # when to show the next picture, so a fast computer doesn't play the video too fast
         shrink = min(1, 1280 / width, 720 / height)  # fits a laptop screen
         start = time.perf_counter()
         
         while True:
-            if not paused:
+            if not paused and behind:
+                behind -= 1
+                paused_time += 1 / shown_fps
+                time.sleep(max(0, due - time.perf_counter()))
+                due = max(due, time.perf_counter() - 1) + 1 / shown_fps
+                show_picture()
+            elif not paused:
                 processed_frame = upcoming.result()
                 if processed_frame is None:
                     break
                 upcoming = tracking.submit(next, pictures, None)
+                pictures_shown += 1
                 fade -= 1 / (FADE * shown_fps)
                 if fade > 0:
                     processed_frame = cv2.addWeighted(title, fade, processed_frame, 1 - fade, 0)
@@ -1139,7 +1212,9 @@ class BallTracker:
                     time.sleep(max(0, due - time.perf_counter()))
                     due = max(due, time.perf_counter() - 1) + 1 / shown_fps  # up to a second late can be caught up
                     # Letting the window shrink the picture takes twice as long
-                    cv2.imshow(WINDOW, cv2.resize(processed_frame, None, fx=shrink, fy=shrink))
+                    small = cv2.resize(processed_frame, None, fx=shrink, fy=shrink)
+                    replay.append(cv2.imencode(".jpg", small, [cv2.IMWRITE_JPEG_QUALITY, 85])[1])
+                    show_picture()
             
             if not show:
                 continue
@@ -1154,6 +1229,18 @@ class BallTracker:
                 upcoming.exception()  # wait: these change what the tracker is working with
             if key == ord('q'):
                 break
+            elif chr(key) in "0123456ymu":
+                if said := self.mark(chr(key), (pictures_shown - 1 - behind) * self.tick):
+                    note, note_until = said, time.perf_counter() + 2
+                    show_picture()
+                    marks_file.write_text(json.dumps([{"frame": self.frame_number(f), "program": program, "right": right}
+                                                      for f, program, right in self.marked]))
+            elif key == ord('b'):
+                # A second before the last reception; the one before it, if that one has only just been seen
+                last = self.last_seen((pictures_shown - 1 - behind) * self.tick - 1.5 * FPS)
+                back = pictures_shown - 1 - round((last[0] - FPS) / self.tick) if last else 0
+                behind, paused, note_until = min(max(back, behind), len(replay) - 1), False, 0
+                show_picture()
             elif key == ord('p'):
                 paused = not paused
                 print(f"{'Paused' if paused else 'Resumed'}")
@@ -1177,9 +1264,6 @@ class BallTracker:
         if output_path:
             writer.shutdown()
             out.release()
-        if show:
-            cv2.destroyAllWindows()
-        
         # Summary
         print("\n=== TRACKING SUMMARY ===")
         print(f"Processed frames: {self.frame_count} ({self.frame_count / elapsed:.1f} FPS)")
@@ -1190,21 +1274,21 @@ class BallTracker:
         for number, (kind, _), team in zip(self.touches, self.contacts, self.teams):
             print(f"  frame {self.frame_number(number)}: {kind}" + (f" ({team} team)" if team else ""))
         print(f"Rallies: {len(self.serves)}, starting at frames {[self.frame_number(t) for t in self.serves]}")
-        ends = self.swapped()
-        changes = [start for (_, before), (start, now) in zip(ends, ends[1:]) if now != before]
+        changes = [start for (_, before), (start, now) in zip(self.ends, self.ends[1:]) if now != before]
         rallies = Rally.rallies(self.story, self.now)
         for (start, end, how, won), (following, *_) in zip(rallies, [*rallies[1:], (self.now, None)]):
             if any(start - 1 <= change <= following + 1 for change in changes):
                 won = None  # the first serve of a set does not go to who won the last point
             print(f"  rally from frame {self.frame_number(start)} " + ("still on" if end is None else f"to {self.frame_number(end)}: {how}")
-                  + (f", won by the {won} side" if won else ""))
-        for side in ("near", "far"):
-            print(f"Receptions, {side} side: {summary([r.result()[::3] for team, r in self.receptions.values() if team == side])}")
+                  + (f", won by {self.team_names[self.team_at(start, won)]}" if won else ""))
+        received = self.received()
+        for team, name in self.team_names.items():
+            print(f"{name}, on the {team} side at the start: {summary([row[3:] for row in received if row[0] == team])}")
         for change in changes:
             print(f"Teams changed ends before frame {self.frame_number(change)}")
-        if players := self.player_stats():
+        if players := per_player(received, self.team_names):
             for row in [{key: key for key in players[0]}, *players]:
-                print("  " + "".join(f"{str(value):{max(len(key), 4) + (8 if key == 'name' else 2)}}" for key, value in row.items()))
+                print("  " + "".join(f"{str(value):{max(len(key), 4) + (8 if key in ('team', 'name') else 2)}}" for key, value in row.items()))
             table = Path(video_path).with_suffix(".players.csv")
             with table.open("w", newline="", encoding="utf-8-sig") as file:  # so Excel reads the names right
                 writer = csv.DictWriter(file, players[0])
@@ -1220,6 +1304,12 @@ class BallTracker:
         
         if output_path:
             print(f"\nOutput saved to: {output_path}")
+        if show:
+            if players:
+                cv2.imshow(WINDOW, table_picture(received, self.team_names))
+                while cv2.waitKey(100) == -1 and cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE) >= 1:
+                    pass  # until a key is pressed or the window is closed
+            cv2.destroyAllWindows()
 
 # RUN
 if __name__ == "__main__":
@@ -1233,6 +1323,8 @@ if __name__ == "__main__":
     parser.add_argument("--zones", type=float, nargs=3, default=ZONES, metavar=("PERFECT", "POSITIVE", "NEUTRAL"),
                         help="how far from that spot, in metres, a pass still gets each grade (default: 1.25 2.75 4.5)")
     parser.add_argument("--fps", type=float, help="frame rate of the video, if the file states a wrong one")
+    parser.add_argument("--teams", nargs=2, metavar=("NEAR", "FAR"), help="names of the teams, by the side they start on")
+    parser.add_argument("--start", type=float, default=0, metavar="S", help="skip this many seconds; the results only cover the rest")
     args = parser.parse_args()
     if args.fps is not None and not 10 <= args.fps <= 250:
         parser.error("--fps must be between 10 and 250")
@@ -1245,5 +1337,7 @@ if __name__ == "__main__":
         show_logo()
     tracker = BallTracker()  # takes a few seconds
     tracker.setter_spot, tracker.zones = args.setter, args.zones
+    if args.teams:
+        tracker.team_names = dict(zip(TEAMS, args.teams))
     tracker.run_tracking(args.video, args.output, show=not args.no_show,
-                         pick_corners=args.court, fps=args.fps)
+                         pick_corners=args.court, fps=args.fps, skip=args.start)
