@@ -10,6 +10,8 @@ MODELS = Path(__file__).parents[1] / "models"
 UPPER = 0.65  # share of a player's height that is cut out: from the head to the waist
 CLEAR = 1.5  # how far ahead of the next best a number must be; tuned on 17 hand-checked players
 WIDTHS = (0.38, 0.5, 0.62)  # where to look across the back
+HEIGHTS = (0.17, 0.22, 0.27, 0.32, 0.37, 0.42)  # and down it; the number is higher up on somebody who crouches
+PART = np.array([[m != n and str(n) in str(m) for m in range(1, 100)] for n in range(1, 100)])  # [n, m]: n is a part of m
 
 
 class NumberReader:
@@ -25,23 +27,33 @@ class NumberReader:
 
     def scores(self, picture):
         """How well each of 1..99 fits. picture: the upper body, blue first."""
-        return np.log(self.as_text(picture) + 0.05) + np.log(self.as_shirt(picture) + 0.05)
+        return sum(np.log(whole(fits) + 0.05) for fits in (self.as_text(picture), self.as_shirt(picture)))
 
     def as_text(self, picture):
         """How well each of 1..99 fits."""
-        x = windows(picture, (0.22, 0.27, 0.32, 0.37, 0.42), (0.12, 0.16), 1.6, (80, 48))
+        x = windows(picture, HEIGHTS[1::2], (0.12, 0.16), 1.6, (80, 48))
         output = self.text.run(None, {self.text.get_inputs()[0].name: (x / 255 - 0.5) / 0.5})[0]
         steps = output[:, :, self.classes].transpose(1, 2, 0)  # time, class, window
         return np.array([fit(steps, [int(digit) for digit in str(number)]).max() for number in range(1, 100)])
 
     def as_shirt(self, picture):
-        x = windows(picture, (0.25, 0.31, 0.37, 0.43), (0.24, 0.32), 1, (64, 64))[:, ::-1]
+        x = windows(picture, HEIGHTS, (0.2, 0.26, 0.34), 1, (64, 64))[:, ::-1]
         return np.sort(self.shirt.run(None, {"x": x})[0], axis=0)[-4:].mean(axis=0)[1:]
 
 
-def clearest(scores):
-    """(the best number, how far ahead it is) after these pictures: many poor ones can add up to a clear one."""
+def whole(fits):
+    """Less for a number that is a part of another one seen there: a window with half of 18 shows a perfect 1."""
+    return fits * (1 - np.where(PART, fits, 0).max(axis=1))
+
+
+def clearest(scores, known=()):
+    """(the best number, how far ahead it is) after these pictures: many poor ones can add up to a clear one.
+
+    known: the numbers read on others of the team; one that was seen often is more likely.
+    """
     score = np.sum(scores, axis=0) / np.sqrt(len(scores))
+    times = np.bincount(known, minlength=100)[1:] if len(known) else np.zeros(99)
+    score = score + np.log((times + 0.5) / (times.max() + 0.5))
     best = int(np.argmax(score)) + 1
     # A window that cuts off half of 17 shows a 7, which is no reason to doubt the 17
     return best, score[best - 1] - max(score[n - 1] for n in range(1, 100) if n != best and str(n) not in str(best))
@@ -50,17 +62,25 @@ def clearest(scores):
 class Follower:
     """Follows one player back and forth from a touch and adds up what is read on their shirt."""
 
-    def __init__(self, reader, receiver):
+    def __init__(self, reader, receiver, track=None):
         self.reader, self.receiver = reader, receiver  # receiver: a future of the box at the touch
+        self.track = {} if track is None else track  # their box in the pictures around it, by the time from the touch; filled later
         self.start, self.before = None, []
         self.seen = -np.inf  # time of the last picture
         self.ends = {}  # after the touch or not: [box, speed, pictures without them], or None once lost
         self.scores = {False: [], True: []}
-        self.number = None
+        self.number = None  # from their own pictures alone
 
     def last(self, later):
         end = self.ends.setdefault(later, [self.start, np.zeros(2), 0])
         return end and end[0]
+
+    def jump(self, later, away):
+        """Go on from where they are known to be: somebody who lunges for the ball is hard to follow."""
+        known = min(self.track, key=lambda time: abs(time - away), default=None)
+        if known is not None and abs(known - away) <= 1:
+            _, speed, _ = self.ends.get(later) or [None, np.zeros(2), 0]
+            self.ends[later] = [self.track[known], speed, 0]
 
     def move(self, later, people):
         """Their box among these people in the next picture; None if hidden, or if it could be somebody else."""
@@ -82,11 +102,15 @@ class Follower:
 
     def read(self, later, shirt):
         self.scores[later].append(self.reader.scores(shirt))
-        sides = [clearest(scores) for scores in self.scores.values() if scores]
-        number, ahead = clearest(self.scores[False] + self.scores[True])
-        # Two numbers mean it went over to somebody else on the way
-        mixed = len(sides) == 2 and sides[0][0] != sides[1][0] and min(sides[0][1], sides[1][1]) > 0.7
-        self.number = number if ahead >= CLEAR and not mixed else None
+        self.number = self.guess()
+
+    def guess(self, known=()):
+        """Their number, or None if it is not clear. known: see clearest."""
+        scores = self.scores[False] + self.scores[True]
+        if not scores:
+            return None
+        number, ahead = clearest(scores, known)
+        return number if ahead >= CLEAR else None
 
 
 def windows(picture, heights, sizes, wide, shape):

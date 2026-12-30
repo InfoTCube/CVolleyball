@@ -36,7 +36,7 @@ MAX_SPEED = 110  # px/frame; anything faster is the tracker switching to another
 LOW_CONFIDENCE = 0.1  # enough for a detection right where the ball should be
 DELAY = 32  # frames between reading a picture and showing it; enough to find who received
 FOLLOW = 90  # frames after a reception in which its player is followed, to read the number
-KEPT = 4, 13  # every 4th picture is kept, 13 of them: from 1 s before a touch, which is judged 19 frames late
+KEPT = 4, 20  # every 4th picture is kept, 20 of them: from 2 s before a touch, which is judged 19 frames late or later
 LOOKS = range(-8, 9, 2)  # frames from a reception to look for its player
 WINDOW = "CVolleyball"
 LOGO = Path(__file__).parents[1] / "CVolleyball.jpeg"
@@ -377,13 +377,14 @@ def ends_changed(rallies):
     return (found == 1).tolist() if np.linalg.norm(teams[0] - teams[1]) > TEAMS_APART else nobody
 
 
-def find_receiver(corners, sightings, x, y, team):
+def find_receiver(corners, sightings, x, y, team, track=None):
     """The box of whoever of this team received at (x, y), or None if that is not clear.
 
     On the far side blockers often hide them at the touch itself, so everyone seen around it is added up by where they are.
     sightings: [(frames from the touch, [(box, confidence, whether the picture cuts their feet off), ...]), ...]
+    track: a dict that gets their box in each of these pictures, by the frames from the touch.
     """
-    places = []  # [(score, box), ...] of the same person
+    places = []  # [(score, box, frames from the touch), ...] of the same person
     seen = []
     feet = [[court_position(corners, ((box[0] + box[2]) / 2, box[3])) for box, _, _ in people] for _, people in sightings]
     # Blockers hardly move, so those of all pictures count in each
@@ -401,19 +402,24 @@ def find_receiver(corners, sightings, x, y, team):
                 continue  # on the other side, or just a part of the player in front
             height = max(bottom - top, 110)  # often only the upper body is seen
             distance = np.hypot(max(left - x, 0, x - right), max(top - y, 0, y - bottom) / 2) / height
-            front_row = 0.6 if team == "near" and v > AT_NET else 1
-            seen.append((front_row * confidence * np.exp(-(distance / 0.35) ** 2) * (1 - 0.04 * abs(away)), box))
-    for score, box in sorted(seen, key=lambda one: -one[0]):
+            likely = 1
+            if team == "near":  # seen from behind the ball is at their head or back, and lower on somebody further away
+                likely = np.clip((0.75 - (y - top) / (bottom - top)) / 0.4, 0.05, 1) * (0.6 if v > AT_NET else 1)
+            seen.append((likely * confidence * np.exp(-(distance / 0.35) ** 2) * (1 - 0.04 * abs(away)), box, away))
+    for score, box, away in sorted(seen, key=lambda one: -one[0]):
         for place in places:
             best = place[0][1]
             if np.hypot((box[0] + box[2] - best[0] - best[2]) / 2, box[1] - best[1]) < 0.45 * max(best[3] - best[1], 110):
-                place.append((score, box))
+                place.append((score, box, away))
                 break
         else:
-            places.append([(score, box)])
-    totals = sorted(((sum(score for score, _ in place), place[0][1]) for place in places), reverse=True)
-    if not totals or totals[0][0] < 0.8 or len(totals) > 1 and totals[0][0] < 1.6 * totals[1][0]:
+            places.append([(score, box, away)])
+    totals = sorted(((sum(one[0] for one in place), place[0][1], i) for i, place in enumerate(places)), reverse=True)
+    if not totals or totals[0][0] < 0.8 or len(totals) > 1 and totals[0][0] < (1.25 if team == "near" else 1.6) * totals[1][0]:
         return None
+    if track is not None:
+        for _, box, away in places[totals[0][2]]:
+            track.setdefault(away, box)  # the best come first
     return totals[0][1]
 
 
@@ -839,21 +845,23 @@ class BallTracker:
         for frame, kind, team in self.story:
             # Some serves are only known when their picture is gone, but then the reception will do
             if kind in ("serve", "reception") and self.court_corners and frame > self.looked + SERVE_FLIGHT:
-                image = next((image for time, image in self.frames if abs(time - frame) <= self.tick / 2), None)
-                if image is not None:
+                away, image = min(((abs(time - frame), image) for time, image in [*self.frames, *self.kept]), key=lambda one: one[0], default=(np.inf, None))
+                if away <= 15:
                     self.looked = frame
                     self.looking.submit(self.look_at_near_team, frame, image[-576:].copy(), image.shape[0] - 576)
             if kind != "reception" or not team or (frame, team) in self.receivers:
                 continue
             _, x, y, _ = min(self.path, key=lambda point: abs(point[0] - frame))
             crops = []
-            for time, image in self.frames:
-                if any(abs(time - frame - look) <= self.tick / 2 for look in LOOKS):
+            kept = dict(self.kept)  # all that is left if the touch was only recognised late
+            for time, image in {**kept, **dict(self.frames)}.items():
+                if any(abs(time - frame - look) <= self.tick / 2 for look in LOOKS) or time in kept and abs(time - frame) <= max(LOOKS):
                     crop, corner = self.crop_around(image, x, y, *((800, 480) if team == "near" else (480, 340)))
                     crops.append((time - frame, crop.copy(), corner))  # the picture itself will be drawn on
-            self.receivers[frame, team] = receiver = self.looking.submit(self.look_again, crops, x, y, team)
+            track = {}
+            self.receivers[frame, team] = receiver = self.looking.submit(self.look_again, crops, x, y, team, track)
             if team == "near" and self.number_reader:  # on the far side the net and blockers are in front of it
-                self.numbers[frame, team] = Follower(self.number_reader, receiver)
+                self.numbers[frame, team] = Follower(self.number_reader, receiver, track)
                 self.names_at[frame, team] = self.names.get(self.team_at(frame, team), {})
 
     def look_at_near_team(self, frame, image, y0):
@@ -870,13 +878,13 @@ class BallTracker:
         self.near_shirts.append((frame, [shirt_colour(image, box) for box in found]))
         self.ends = list(zip([frame for frame, _ in self.near_shirts], ends_changed([colours for _, colours in self.near_shirts])))
 
-    def look_again(self, crops, x, y, team):
+    def look_again(self, crops, x, y, team, track=None):
         sightings = []
         for away, crop, (x0, y0) in crops:
             found = self.people_in(crop, 0.15)
             sightings.append((away, [((a + x0, b + y0, c + x0, d + y0), float(confidence), d > crop.shape[0] - 4)
                                      for (a, b, c, d), confidence in zip(found.xyxy.tolist(), found.conf)]))
-        return find_receiver(self.court_corners, sightings, x, y, team)
+        return find_receiver(self.court_corners, sightings, x, y, team, track)
 
     def follow_receivers(self):
         """Read the shirts of the last receivers in each new picture, until it is clear enough or they are lost."""
@@ -896,11 +904,12 @@ class BallTracker:
             follower.before.append((away, image))
             return
         for earlier, picture in reversed(follower.before):
-            self.follow_to(follower, False, picture)
+            self.follow_to(follower, False, earlier, picture)
         follower.before = []
-        self.follow_to(follower, True, image)
+        self.follow_to(follower, True, away, image)
 
-    def follow_to(self, follower, later, image):
+    def follow_to(self, follower, later, away, image):
+        follower.jump(later, away)
         box = follower.last(later)
         if not box:
             return
@@ -917,6 +926,12 @@ class BallTracker:
         """The team on this side then, called by the side it started on."""
         swapped = next((now for start, now in reversed(self.ends) if start <= frame + SERVE_FLIGHT), False)
         return {"near": "far", "far": "near"}[side] if swapped else side
+
+    def number_of(self, frame, side):
+        """The number of who received then, helped by the others read on that team; None if it is not clear."""
+        follower, team = self.numbers.get((frame, side)), self.team_at(frame, side)
+        return follower and follower.guess([other.number for at, other in list(self.numbers.items())
+                                            if other.number and other is not follower and self.team_at(*at) == team])
 
     def last_seen(self, shown):
         """(frame, whether the viewer added it) of the last reception by this time, or None."""
@@ -960,8 +975,7 @@ class BallTracker:
         for frame, (side, result) in sorted(self.receptions.items()):
             if judged.get(frame) == "no reception":
                 continue
-            follower = self.numbers.get((frame, side))
-            number = follower and follower.number
+            number = self.number_of(frame, side)
             mark, _, _, sure = result.result()
             mark, sure = judged.get(frame, mark), sure or frame in judged
             team = self.team_at(frame, side)
@@ -1097,7 +1111,7 @@ class BallTracker:
             if len(self.frames) == self.frames.maxlen:
                 number, image = self.frames.popleft()  # not looked at any more, so it can be drawn on
                 known = SimpleNamespace(**{**vars(self), "path": list(self.path), "receptions": dict(self.receptions),
-                                           "receivers": dict(self.receivers), "numbers": dict(self.numbers), "team_at": self.team_at})
+                                           "receivers": dict(self.receivers), "numbers": dict(self.numbers), "team_at": self.team_at, "number_of": self.number_of})
                 drawn = drawing.submit(draw, known, image, number)
         if drawn:
             yield drawn.result()
