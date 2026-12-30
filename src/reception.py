@@ -160,19 +160,18 @@ def grade(corners, frame_size, path, reception, following, side, receiver=None, 
 
 
 def per_player(receptions):
-    """Rows for a table, most receptions first, from [(side, number or None, name, grade, whether that is sure), ...].
+    """Rows for a table, most receptions first, from [(team, number or None, name, grade, whether that is sure), ...].
 
     A lost ball is "=", an overpass "/". Shares are of the graded receptions.
     """
-    # ponytail: a side is taken for a team, so count each set on its own; teams change ends after it
     players = {}
-    for side, number, name, mark, sure in receptions:
-        players.setdefault((side, number), []).append((name, mark, sure))
+    for team, number, name, mark, sure in receptions:
+        players.setdefault((team, number), []).append((name, mark, sure))
     rows = []
-    for (side, number), seen in sorted(players.items(), key=lambda p: (p[0][0] != "near", p[0][1] is None, -len(p[1]), p[0][1] or 0)):
+    for (team, number), seen in sorted(players.items(), key=lambda p: (p[0][0] != "near", p[0][1] is None, -len(p[1]), p[0][1] or 0)):
         marks = [mark for _, mark, _ in seen if mark]
         share = lambda good: f"{sum(mark in good for mark in marks) / len(marks):.0%}" if marks else ""
-        rows.append({"side": side, "number": number or "unknown", "name": seen[0][0], "receptions": len(seen),
+        rows.append({"team": team, "number": number or "unknown", "name": seen[0][0], "receptions": len(seen),
                      "positive": share(POSITIVE), "perfect": share("#"), **{mark: marks.count(mark) for mark in "#+!-/="},
                      "unsure": sum(not sure for _, _, sure in seen)})
     return rows

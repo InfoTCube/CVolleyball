@@ -61,6 +61,9 @@ END_LINE = 17.5  # metres; the far end line is at 18, and feet are cut off by a 
 JUMP = 8  # metres; someone jumping at the net can look this much further away than they are
 FAR_COURT = 14  # metres; people beyond this are mostly from the far side, good enough to learn shirts
 SHIRTS_NEEDED = 6  # seen on each side before comparing
+FIRST_RALLIES = 4  # teams never change ends this early, so these show who is who
+CHANGE_COST = 80  # of a change of ends, in colour difference summed over the rallies
+TEAMS_APART = 45  # colour difference; 56 to 109 between the teams of six matches, up to 28 within one team
 
 # Court floor in metres, in click order: near-left, near-right, far-right, far-left
 COURT = np.array([[0, 0], [9, 0], [9, 18], [0, 18]], dtype=np.float32)
@@ -339,6 +342,38 @@ def side_of(corners, box, shirt, seen):
     return float(np.clip(2 * (far - near) / max(far + near, 1), -1, 1))
 
 
+def ends_changed(rallies):
+    """For each rally, whether the teams have swapped sides since the first one.
+
+    rallies: the shirt colours of the near team in each. They are sorted into two groups that change as rarely
+    as possible; a libero in the other team's colour is outvoted. If the groups look alike, nobody changed.
+    """
+    typical = np.array([np.median(shirts, axis=0) if len(shirts) >= 2 else [np.nan] * 3 for shirts in rallies]).reshape(-1, 3)
+    known = ~np.isnan(typical[:, 0])
+    nobody = [False] * len(rallies)
+    if known[:FIRST_RALLIES].sum() < 2:
+        return nobody
+    first = np.median(typical[:FIRST_RALLIES][known[:FIRST_RALLIES]], axis=0)
+    away = np.where(known, np.linalg.norm(typical - first, axis=1), -1)
+    teams = [first, np.median(typical[np.argsort(-away)[:max(2, len(rallies) // 5)]], axis=0)]
+    for _ in range(8):
+        cost = np.nan_to_num(np.stack([np.linalg.norm(typical - team, axis=1) for team in teams], axis=1))
+        total, came_from = np.array([cost[0, 0], np.inf]), []
+        for now in cost[1:]:
+            swapped = total[::-1] + CHANGE_COST
+            came_from.append(swapped < total)
+            total = np.minimum(total, swapped) + now
+        found = [int(total.argmin())]
+        for change in reversed(came_from):
+            found.append(found[-1] ^ int(change[found[-1]]))
+        found = np.array(found[::-1])
+        groups = [typical[known & (found == team)] for team in (0, 1)]
+        if min(map(len, groups)) < 3:
+            return nobody
+        teams = [np.median(group, axis=0) for group in groups]
+    return (found == 1).tolist() if np.linalg.norm(teams[0] - teams[1]) > TEAMS_APART else nobody
+
+
 def find_receiver(corners, sightings, x, y, team):
     """The box of whoever of this team received at (x, y), or None if that is not clear.
 
@@ -437,13 +472,16 @@ class BallTracker:
         self.receivers = {}  # (frame, team) of a reception: a future of the player's box or None
         self.numbers = {}  # the same: a Follower, whose number is None until it is clear
         self.kept = deque(maxlen=KEPT[1])  # (time, copy of the image), as the others are drawn on
-        self.names = {}  # {"near": {"9": "Ngapeth", ...}, "far": {...}}, if known
+        self.names = {}  # {"near": {"9": "Ngapeth", ...}, "far": {...}}, if known; by the side a team starts on
+        self.names_at = {}  # (frame, side) of a reception: the names of the team there
         self.number_reader = NumberReader() if onnxruntime else None
         self.looking = ThreadPoolExecutor(1)
         self.person_lock = Lock()  # the model can only look at one picture at a time
         self.story = []  # (frame, type, team) of each touch
         # Shirt colours seen on each side of the net; short, so it follows a change of ends
         self.shirts = {"near": deque(maxlen=100), "far": deque(maxlen=100)}
+        self.near_shirts = []  # (frame, colours of the near team) at each serve, to notice a change of ends
+        self.looked = -np.inf  # time of the last serve at which the whole near team was looked at
         self.frames = deque(maxlen=DELAY + 1)  # (time, image); touches are judged 19 frames late
         
         # Ball tracking
@@ -793,6 +831,11 @@ class BallTracker:
 
     def find_receivers(self):
         for frame, kind, team in self.story:
+            if kind == "serve" and self.court_corners and frame > self.looked + FPS:
+                image = next((image for time, image in self.frames if abs(time - frame) <= self.tick / 2), None)
+                if image is not None:
+                    self.looked = frame
+                    self.looking.submit(self.look_at_near_team, frame, image[-576:].copy(), image.shape[0] - 576)
             if kind != "reception" or not team or (frame, team) in self.receivers:
                 continue
             _, x, y, _ = min(self.path, key=lambda point: abs(point[0] - frame))
@@ -804,6 +847,20 @@ class BallTracker:
             self.receivers[frame, team] = receiver = self.looking.submit(self.look_again, crops, x, y, team)
             if team == "near" and self.number_reader:  # on the far side the net and blockers are in front of it
                 self.numbers[frame, team] = Follower(self.number_reader, receiver)
+                self.names_at[frame, team] = self.names.get(self.team_at(frame, team), {})
+
+    def look_at_near_team(self, frame, image, y0):
+        """Everyone in the near half but at the net, where the other team is close."""
+        found = []
+        for x0 in range(0, max(image.shape[1] - 960, 0) + 1, 480):
+            crop = image[:, x0:x0 + 960]
+            for left, top, right, bottom in self.people_in(crop, 0.4).xyxy.tolist():
+                box = [int(left) + x0, int(top), int(right) + x0, int(bottom)]
+                x, y = court_position(self.court_corners, ((box[0] + box[2]) / 2, box[3] + y0))
+                whole = left > 3 and right < crop.shape[1] - 3 and 3 < top and bottom < len(crop) - 4
+                if whole and -0.5 < x < 9.5 and 0 < y < 7.5 and all(dist(box[:2], other[:2]) > 40 for other in found):
+                    found.append(box)
+        self.near_shirts.append((frame, [shirt_colour(image, box) for box in found]))
 
     def look_again(self, crops, x, y, team):
         sightings = []
@@ -848,13 +905,24 @@ class BallTracker:
             if min(shirt.shape[:2]) > 20:
                 follower.read(later, shirt)
 
+    def swapped(self):
+        """[(frame of a serve, whether the teams have changed ends by then), ...]"""
+        shirts = list(self.near_shirts)
+        return list(zip([frame for frame, _ in shirts], ends_changed([colours for _, colours in shirts])))
+
+    def team_at(self, frame, side):
+        """The team on this side then, called by the side it started on."""
+        swapped = next((now for start, now in reversed(self.swapped()) if start <= frame + 1), False)
+        return {"near": "far", "far": "near"}[side] if swapped else side
+
     def player_stats(self):
         """What each player received; call after finish."""
         rows = []
-        for frame, (team, result) in sorted(self.receptions.items()):
-            follower = self.numbers.get((frame, team))
+        for frame, (side, result) in sorted(self.receptions.items()):
+            follower = self.numbers.get((frame, side))
             number = follower and follower.number
             mark, _, _, sure = result.result()
+            team = self.team_at(frame, side)
             rows.append((team, number, self.names.get(team, {}).get(str(number), ""), mark, sure))
         return per_player(rows)
 
@@ -1122,11 +1190,18 @@ class BallTracker:
         for number, (kind, _), team in zip(self.touches, self.contacts, self.teams):
             print(f"  frame {self.frame_number(number)}: {kind}" + (f" ({team} team)" if team else ""))
         print(f"Rallies: {len(self.serves)}, starting at frames {[self.frame_number(t) for t in self.serves]}")
-        for start, end, how, won in Rally.rallies(self.story, self.now):
+        ends = self.swapped()
+        changes = [start for (_, before), (start, now) in zip(ends, ends[1:]) if now != before]
+        rallies = Rally.rallies(self.story, self.now)
+        for (start, end, how, won), (following, *_) in zip(rallies, [*rallies[1:], (self.now, None)]):
+            if any(start - 1 <= change <= following + 1 for change in changes):
+                won = None  # the first serve of a set does not go to who won the last point
             print(f"  rally from frame {self.frame_number(start)} " + ("still on" if end is None else f"to {self.frame_number(end)}: {how}")
                   + (f", won by the {won} side" if won else ""))
         for side in ("near", "far"):
             print(f"Receptions, {side} side: {summary([r.result()[::3] for team, r in self.receptions.values() if team == side])}")
+        for change in changes:
+            print(f"Teams changed ends before frame {self.frame_number(change)}")
         if players := self.player_stats():
             for row in [{key: key for key in players[0]}, *players]:
                 print("  " + "".join(f"{str(value):{max(len(key), 4) + (8 if key == 'name' else 2)}}" for key, value in row.items()))

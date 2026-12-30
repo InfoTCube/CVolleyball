@@ -6,7 +6,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "src"))
 import ball_tracking
-from ball_tracking import BallTracker, ball_height, bounced_straight, contact, court_position, find_receiver, hidden_touch, is_serve, kink_and_turn, order_corners, side_of, stopped_or_bounced, stripes, strongest, travel
+from ball_tracking import BallTracker, ball_height, bounced_straight, contact, court_position, ends_changed, find_receiver, hidden_touch, is_serve, kink_and_turn, order_corners, side_of, stopped_or_bounced, stripes, strongest, travel
 from rally import KINDS, Rally
 
 ball_tracking.load_model = lambda path: None  # these checks don't need the models
@@ -127,6 +127,16 @@ def test_bounced_straight():
     assert bounced_straight(rise(16), 100, down, up, 30)
     assert not bounced_straight(rise(28), 100, down, up, 30)  # a pass
     assert not bounced_straight(rise(16, 9), 100, down, np.array([10, -30]), 30)  # turned by arms
+
+
+def test_ends_changed():
+    def rally(*brightness):
+        return [np.array([value, 128, 128]) for value in brightness]
+    light, dark = rally(120, 125, 60, 118), rally(58, 122, 62, 66)  # each with a libero in the other colour
+    odd = rally(60, 62)
+    assert ends_changed([light] * 9 + [odd, []] + [light] * 9 + [dark] * 20 + [light] * 6) == [False] * 20 + [True] * 20 + [False] * 6
+    assert not any(ends_changed([light] * 9 + [rally(90, 95, 60)] * 9))  # a little darker is not another team
+    assert ends_changed([light, dark]) == [False, False] and ends_changed([]) == []
 
 
 def test_rallies():
@@ -347,6 +357,7 @@ if __name__ == "__main__":
     test_travel()
     test_hidden_touch()
     test_rallies()
+    test_ends_changed()
     test_bounced_straight()
     test_stopped_or_bounced()
     test_rally()

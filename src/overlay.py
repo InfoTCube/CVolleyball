@@ -68,7 +68,7 @@ class Overlay:
             self.paste(frame, GRADE_PLACE, (mark, sure, metres and round(metres, 1), peak, team), (760, 230), self.paint_grade, ZOOM)
             follower = tracker.numbers.get((start, team))
             if number := follower and follower.number:
-                name = tracker.names.get(team, {}).get(str(number), "")
+                name = tracker.names_at.get((start, team), {}).get(str(number), "")
                 self.paste(frame, PLAYER_PLACE, (number, name), (280, 230), self.paint_player, ZOOM)
         elif kind == "reception" and start not in graded and now - start < PENDING:
             self.draw_zones(frame, team)
