@@ -1,4 +1,5 @@
 """Loads the models, on the graphics chip if there is a good enough one (Windows only), else on the processor."""
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Lock
 from time import perf_counter
@@ -23,6 +24,7 @@ HELPER_FRAMES = 9  # it looks at this many at once
 HELPER_SIZE = (768, 432)  # width, height
 HELPER_SURE = 0.5
 HELPER_BALLS = 3  # at most this many in one picture
+SHRINKING = ThreadPoolExecutor(4)  # one after another takes 25 ms longer
 
 
 def on_graphics_chip(path, shape):
@@ -103,7 +105,7 @@ def load_helper():
 
 
 def find_moving_balls(run, images):
-    small = [cv2.resize(cv2.cvtColor(image, cv2.COLOR_BGR2GRAY), HELPER_SIZE, interpolation=cv2.INTER_AREA) for image in images]
+    small = list(SHRINKING.map(lambda image: cv2.resize(cv2.cvtColor(image, cv2.COLOR_BGR2GRAY), HELPER_SIZE, interpolation=cv2.INTER_AREA), images))
     small += small[-1:] * (HELPER_FRAMES - len(small))
     grids = run(np.stack(small)[None].astype(np.float32) / 255)[0]
     height, width = images[0].shape[:2]

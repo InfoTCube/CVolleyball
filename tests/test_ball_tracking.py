@@ -236,6 +236,13 @@ def test_video_ends_after_reception():
     tracker.grade_receptions()
     mark, _, _, sure = tracker.receptions[100][1].result()
     assert mark and not sure
+    # Nobody played it on: lost, unless the receiving team serves next, which means it won the point
+    tracker.contacts, tracker.ended = [("reception", None), ("serve", None)], False
+    for server, lost in (("near", True), ("far", False)):
+        tracker.story = [(100, "reception", "far"), (500, "serve", server)]
+        tracker.grade_receptions()
+        mark, _, _, sure = tracker.receptions[100][1].result()
+        assert (mark == "=") == lost and not sure
 
 
 def test_count_touches():
@@ -288,9 +295,18 @@ def test_rally():
     # the serve decides that this is a reception, and the order of play who touched the ball
     assert rally_of(serve, reception, (80, ["set"], 0), (110, ["attack"], 0)) == [
         (10, "serve", "far"), (35, "reception", "near"), (80, "set", "near"), (110, "attack", "near")]
-    # a false touch in between is left out, and one wrong player doesn't matter
-    assert rally_of(serve, (24, ["none"], 1), reception, (80, ["set"], -1), (110, ["attack"], 1))[1:] == [
+    # a false touch in between is left out, and one player who seems to be the wrong one doesn't matter
+    assert rally_of(serve, (24, ["none"], 1), reception, (80, ["set"], -0.9), (110, ["attack"], 1))[1:] == [
         (35, "reception", "near"), (80, "set", "near"), (110, "attack", "near")]
+    # but if only an opponent is there for sure, it was an overpass
+    assert rally_of(serve, reception, (95, ["set"], -1), (125, ["attack"], 0))[1:3] == [(35, "reception", "near"), (95, "set", "far")]
+    # A quick set never is: there the setter jumps in front of an opponent
+    assert rally_of(serve, reception, (80, ["set"], -1), (110, ["attack"], 0))[1:3] == [(35, "reception", "near"), (80, "set", "near")]
+    # the same team serves again although nobody was seen playing its serve: a lost reception, but not if the others serve
+    ace, again = (400, ["serve"], 1, 45, 0, False, None, None, 1), (690, ["serve"], 1, 45)
+    assert rally_of(ace, again) == [(400, "serve", "near"), (430, "reception", "far"), (690, "serve", "near")]
+    assert rally_of(ace, (690, ["serve"], -1, 20)) == [(400, "serve", "near"), (690, "serve", "far")]
+    assert rally_of(ace, (1690, *again[1:])) == [(400, "serve", "near"), (1690, "serve", "near")]  # a rally may be missing
     # a large ball at the serve and a small one at the reception: served from the near side
     assert rally_of((10, ["serve"], 0, 40), (35, ["reception"], 0, 18))[1:] == [(35, "reception", "far")]
     # a blocker is nearest, but the ball drops fast towards the camera: a far attack, unless it is slow
@@ -315,6 +331,10 @@ def test_rally():
     # after a pause the ball is only passed back to the server, until the next serve
     back = 180, ["reception"], 1, 36, 0, None, None, (3, 0.9)
     assert [touch[0] for touch in rally_of(serve, back, (450, ["serve"], 0), (475, ["reception"], 1))] == [10, 450, 475]
+    # unless it is played on, then only the serve was not seen; at the start of the video that can't be told
+    back, played = (200, ["reception"], 1, 36, 0, None, None, (3, 0.9)), [(245, ["set"], 1), (275, ["attack"], 1)]
+    for shift, kind in ((0, "reception"), (-190, "bump")):
+        assert rally_of(*[(touch[0] + shift, *touch[1:]) for touch in (back, *played)])[0][1] == kind
     # a player bouncing the ball before the serve
     assert rally_of((10, ["serve", "bump"], 1, 40, 0, None, (9, 0.6)))[0][1] == "serve"
     assert rally_of((10, ["serve", "bump"], 1, 40, 0, None, (3, 1.0)))[0][1] != "serve"

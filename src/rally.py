@@ -35,6 +35,10 @@ ENDS = 1.75  # a rally mostly ends with the ball on the floor, so before a pause
 UNTOUCHED = 90  # frames; no pass stays in the air this long, so the rally is over
 FOLLOWED, NOT_FOLLOWED = 1, -2  # something always happens after a reception, at least the ball lands
 CLEARLY = 1  # a ball that ends a rally was received, not just landed, if that fits this much better; less took serves into the net
+RECEIVED = 4  # own score of a surely received ball, which counts without a serve if it is set next
+AT_BALL, SURE_SIDE = 0.05, 0.99  # body heights from the ball, and how sure the side of everybody that close must be to see an overpass
+QUICK_SET = 55  # frames; a ball set this soon after a reception was passed to the setter, whoever stands behind them
+NEXT_SERVE = 450  # frames; after an ace the next serve came 260 to 315 later, and with a longer gap a rally may be missing between
 TOUCH_BONUS = 1  # above 0 finds more touches and more false ones
 SETTINGS = Path(__file__).parents[1] / "models" / "rally.json"
 
@@ -182,14 +186,16 @@ class Rally:
             step = self.came_from[i].get((kind, side))
         story = story[::-1]
         for i, (touch, kind, team) in enumerate(story):
-            if i and kind in ("reception", "bump"):  # only the first touch after a serve is a reception
-                before, kind_before, _ = story[i - 1]
+            if kind in ("reception", "bump"):  # only the first touch after a serve is a reception
+                before, kind_before, _ = story[i - 1] if i else ({"frame": 0}, None, None)
                 pause = touch["frame"] - before["frame"]
+                following, after, by = story[i + 1] if i + 1 < len(story) else (None, None, None)
+                # Nobody sets a ball that is only passed back to the server
+                played = (after == "set" and by == team and following["frame"] - touch["frame"] <= UNTOUCHED
+                          and self.own_score(touch)[RECEPTION, SIDES.index(team)] >= RECEIVED)
                 served = kind_before == "serve" and pause <= SERVE_FLIGHT
-                unseen_serve = pause >= SERVE_PAUSE and self.flew_in(touch)[SIDES.index(team)]
+                unseen_serve = pause >= SERVE_PAUSE and (played or i and self.flew_in(touch)[SIDES.index(team)])
                 story[i] = (touch, "reception" if served and kind == "reception" or unseen_serve else "bump", team)
-            elif kind == "reception":
-                story[i] = (touch, "bump", team)
         # A lost reception ends on the floor too, so there only the touch itself can tell which of the two it was
         for i, (touch, kind, team) in enumerate(story):
             following, after, _ = story[i + 1] if i + 1 < len(story) else (None, "floor", None)
@@ -227,5 +233,27 @@ class Rally:
             elif i and touch["frame"] - story[i - 1][0]["frame"] >= SERVE_PAUSE:
                 playing = False
             if playing:
+                if team and kind != "serve" and rallies and rallies[-1][1] == "reception":
+                    at_ball = [side for distance, side, _ in touch["reach"] if distance <= AT_BALL]
+                    if kind == "set" and touch["frame"] - rallies[-1][0]["frame"] <= QUICK_SET:
+                        team = rallies[-1][2]
+                    elif at_ball and abs(sum(at_ball)) >= SURE_SIDE * len(at_ball):
+                        team = SIDES[at_ball[0] < 0]  # teams mostly play on after a reception, but not if only an opponent is there
                 rallies.append((touch, kind, team))
-        return rallies
+        return self.with_aces(rallies)
+
+    @staticmethod
+    def with_aces(story):
+        """The story with a lost reception after each serve that nobody played although the same team serves next.
+
+        That team won the point then, so the ball was received badly, even if it was not seen.
+        """
+        found = []
+        for i, (touch, kind, team) in enumerate(story):
+            found.append((touch, kind, team))
+            following, landed = next(((later, story[i + 1:j]) for j, later in enumerate(story) if j > i and later[1] == "serve"), (None, []))
+            if (kind == "serve" and touch["features"][TOSSED] and following and following[2] == team
+                    and following[0]["frame"] - touch["frame"] <= NEXT_SERVE and all(what == "floor" for _, what, _ in landed)):
+                at = min([touch["frame"] + SERVE_FLIGHT // 2, *(ball["frame"] - 1 for ball, _, _ in landed)])
+                found.append(({"frame": at, "reach": []}, "reception", SIDES[team == "near"]))
+        return found

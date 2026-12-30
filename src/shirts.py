@@ -9,6 +9,7 @@ from models import onnxruntime
 MODELS = Path(__file__).parents[1] / "models"
 UPPER = 0.65  # share of a player's height that is cut out: from the head to the waist
 CLEAR = 1.5  # how far ahead of the next best a number must be; tuned on 17 hand-checked players
+ENOUGH = 4, 4  # pictures, and how far ahead after them, to stop reading: more only slows down the ball model
 WIDTHS = (0.38, 0.5, 0.62)  # where to look across the back
 HEIGHTS = (0.17, 0.22, 0.27, 0.32, 0.37, 0.42)  # and down it; the number is higher up on somebody who crouches
 PART = np.array([[m != n and str(n) in str(m) for m in range(1, 100)] for n in range(1, 100)])  # [n, m]: n is a part of m
@@ -70,6 +71,7 @@ class Follower:
         self.ends = {}  # after the touch or not: [box, speed, pictures without them], or None once lost
         self.scores = {False: [], True: []}
         self.number = None  # from their own pictures alone
+        self.done = False  # sure enough of it
 
     def last(self, later):
         end = self.ends.setdefault(later, [self.start, np.zeros(2), 0])
@@ -103,6 +105,8 @@ class Follower:
     def read(self, later, shirt):
         self.scores[later].append(self.reader.scores(shirt))
         self.number = self.guess()
+        scores = self.scores[False] + self.scores[True]
+        self.done = len(scores) >= ENOUGH[0] and clearest(scores)[1] >= ENOUGH[1]
 
     def guess(self, known=()):
         """Their number, or None if it is not clear. known: see clearest."""

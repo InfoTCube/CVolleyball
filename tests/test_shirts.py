@@ -45,7 +45,11 @@ def test_follower():
         assert follower.last(later) == follower.start
     assert follower.move(True, [(110, 100, 190, 300), (400, 100, 480, 300)]) == (110, 100, 190, 300)
     follower.read(True, 7)
-    assert follower.number == 7
+    assert follower.number == 7 and not follower.done
+    for _ in range(3):
+        follower.read(True, 7)
+    assert follower.done  # four pictures that agree are enough
+    follower.scores = {False: [], True: []}
     follower.reader.scores = lambda numbers: np.where(np.isin(np.arange(1, 100), numbers), 0.0, -2.0)
     follower.scores = {False: [], True: []}
     follower.read(True, [7, 17])

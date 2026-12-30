@@ -15,9 +15,10 @@ import cv2
 import numpy as np
 from ultralytics import YOLO
 
+from court import GOOD_FIT, find_court
 from models import HELPER_FRAMES, MODEL_SIZE, load_helper, load_model, onnxruntime
 from overlay import Overlay, table_picture
-from rally import SERVE_FLIGHT, Rally
+from rally import SERVE_FLIGHT, SIDES, Rally
 from reception import FPS, SPOT, TEAMS, ZONES, grade, per_player, summary
 from shirts import UPPER, Follower, NumberReader
 
@@ -37,6 +38,7 @@ LOW_CONFIDENCE = 0.1  # enough for a detection right where the ball should be
 DELAY = 32  # frames between reading a picture and showing it; enough to find who received
 FOLLOW = 90  # frames after a reception in which its player is followed, to read the number
 KEPT = 4, 20  # every 4th picture is kept, 20 of them: from 2 s before a touch, which is judged 19 frames late or later
+SPREAD_OUT = 70  # frames after a near serve until that team has left the net and can be told by its shirts
 LOOKS = range(-8, 9, 2)  # frames from a reception to look for its player
 WINDOW = "CVolleyball"
 LOGO = Path(__file__).parents[1] / "CVolleyball.jpeg"
@@ -70,6 +72,7 @@ TEAMS_APART = 45  # colour difference; 56 to 109 between the teams of six matche
 
 # Court floor in metres, in click order: near-left, near-right, far-right, far-left
 COURT = np.array([[0, 0], [9, 0], [9, 18], [0, 18]], dtype=np.float32)
+COURT_LINES = np.array([[[0, y], [9, y]] for y in (0, 6, 9, 12, 18)] + [[[x, 0], [x, 18]] for x in (0, 9)], dtype=np.float32)
 BALL_WIDTH = 0.21  # metres
 
 
@@ -141,10 +144,12 @@ def order_corners(points):
 
 
 def pick_court(frame, video_path):
-    """Let the user click the 4 court corners and save them next to the video."""
+    """Show the court that was found; the user accepts it or clicks the 4 corners. Saves them next to the video."""
     names = ["near-left", "near-right", "far-right", "far-left"]
     points = []
     window = "Court corners (Esc = cancel)"
+    print("Looking for the court...")
+    found, _ = find_court(video_path)
 
     def click(event, x, y, *_):
         if event == cv2.EVENT_LBUTTONDOWN and len(points) < 4:
@@ -154,12 +159,19 @@ def pick_court(frame, video_path):
     cv2.setMouseCallback(window, click)
     while len(points) < 4:
         view = frame.copy()
-        cv2.putText(view, f"Click the {names[len(points)]} corner", (30, 80),
+        offer = found and not points
+        if offer:
+            lines = cv2.perspectiveTransform(COURT_LINES, cv2.getPerspectiveTransform(COURT, np.float32(found)))
+            cv2.polylines(view, list(np.int32(lines)), False, (0, 0, 255), 3, cv2.LINE_AA)
+        cv2.putText(view, f"{'Enter if this is the court, or click' if offer else 'Click'} the {names[len(points)]} corner", (30, 80),
                     cv2.FONT_HERSHEY_SIMPLEX, 1.5, (0, 255, 255), 3)
         for point in points:
             cv2.circle(view, point, 8, (0, 0, 255), -1)
         cv2.imshow(window, view)
-        if cv2.waitKey(20) & 0xFF == 27:
+        key = cv2.waitKey(20) & 0xFF
+        if key == 13 and offer:
+            points = found
+        elif key == 27:
             break
     cv2.destroyWindow(window)
     if len(points) == 4:
@@ -490,7 +502,7 @@ class BallTracker:
         self.person_lock = Lock()  # the model can only look at one picture at a time
         self.story = []  # (frame, type, team) of each touch
         # Shirt colours seen on each side of the net; short, so it follows a change of ends
-        self.shirts = {"near": deque(maxlen=100), "far": deque(maxlen=100)}
+        self.shirts = {side: deque(maxlen=100) for side in SIDES}
         self.near_shirts = []  # (frame, colours of the near team) at each serve or reception, to notice a change of ends
         self.ends = []  # [(frame of a serve or reception, whether the teams have changed ends by then), ...]
         self.looked = -np.inf  # time of the last serve or reception at which the whole near team was looked at
@@ -845,7 +857,9 @@ class BallTracker:
         for frame, kind, team in self.story:
             # Some serves are only known when their picture is gone, but then the reception will do
             if kind in ("serve", "reception") and self.court_corners and frame > self.looked + SERVE_FLIGHT:
-                away, image = min(((abs(time - frame), image) for time, image in [*self.frames, *self.kept]), key=lambda one: one[0], default=(np.inf, None))
+                near_serves = (kind == "serve") == (team == "near")
+                at = frame + (SPREAD_OUT - (kind == "reception") * SERVE_FLIGHT // 2 if near_serves else 0)
+                away, image = min(((abs(time - at), image) for time, image in [*self.frames, *self.kept]), key=lambda one: one[0], default=(np.inf, None))
                 if away <= 15:
                     self.looked = frame
                     self.looking.submit(self.look_at_near_team, frame, image[-576:].copy(), image.shape[0] - 576)
@@ -876,7 +890,10 @@ class BallTracker:
                 if whole and -0.5 < x < 9.5 and 0 < y < 7.5 and all(dist(box[:2], other[:2]) > 40 for other in found):
                     found.append(box)
         self.near_shirts.append((frame, [shirt_colour(image, box) for box in found]))
+        before = self.ends[-1][1] if self.ends else False
         self.ends = list(zip([frame for frame, _ in self.near_shirts], ends_changed([colours for _, colours in self.near_shirts])))
+        if self.ends[-1][1] != before:  # the shirts seen on each side so far are now on the other one
+            self.shirts = {side: deque(maxlen=100) for side in SIDES}
 
     def look_again(self, crops, x, y, team, track=None):
         sightings = []
@@ -897,7 +914,7 @@ class BallTracker:
     def follow(self, follower, away, image):
         if follower.start is None:
             follower.start = follower.receiver.result() or ()
-        if not follower.start:
+        if not follower.start or follower.done:
             return
         # Pictures from before the touch come oldest first, but have to be followed back from it
         if away <= 0:
@@ -909,6 +926,8 @@ class BallTracker:
         self.follow_to(follower, True, away, image)
 
     def follow_to(self, follower, later, away, image):
+        if follower.done:
+            return
         follower.jump(later, away)
         box = follower.last(later)
         if not box:
@@ -990,11 +1009,15 @@ class BallTracker:
         for (frame, kind, team), following, (_, player) in zip(self.story, [*self.story[1:], None], self.contacts):
             if kind != "reception" or not team:
                 continue
-            if (following[0] if following else self.now) - frame >= LOST or following and following[1] == "serve":
+            lost = (following[0] if following else self.now) - frame >= LOST or following and following[1] == "serve"
+            next_server = next((side for later, what, side in self.story if later > frame and what == "serve"), None)
+            if lost and next_server != team:
                 self.receptions[frame] = team, self.grading.submit(lambda: ("=", None, None, False))
                 continue
+            if lost:  # they serve next, so they won the point: the ball was played on, but that was not seen
+                following = None
             cut = not following
-            if cut and not self.ended:
+            if cut and not lost and not self.ended:
                 continue
             following = following or (frame + PASS, "set", team)
             receiver = None
@@ -1149,13 +1172,17 @@ class BallTracker:
         print("  'y' - the program is right, '0' - it was no reception, 'm' - one was missed")
         print(f"  'u' - undo, 'b' - back to the reception before, up to {REPLAY} seconds")
         
-        if pick_corners:
+        if pick_corners or show and not court_file(video_path).exists():
             ret, first = cap.read()
             if ret:
                 pick_court(first, video_path)
             cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
         if court_file(video_path).exists():
             self.court_corners = json.loads(court_file(video_path).read_text())
+        elif not show:  # nobody can check it
+            found, fit = find_court(video_path)
+            self.court_corners = found if fit >= GOOD_FIT else None
+            print(f"Court found: {found}" if self.court_corners else "No court found, so no teams or grades: mark it with --court")
         names = Path(video_path).with_suffix(".players.json")
         if names.exists():
             self.names = json.loads(names.read_text(encoding="utf-8"))
@@ -1189,8 +1216,8 @@ class BallTracker:
         replay = deque(maxlen=round(REPLAY * shown_fps))  # the last pictures as shown, as JPEG
         behind = 0  # how many pictures ago the one on the screen was new
 
-        def show_picture():
-            small = cv2.imdecode(replay[-1 - behind], cv2.IMREAD_COLOR)
+        def show_picture(small=None):
+            small = cv2.imdecode(replay[-1 - behind], cv2.IMREAD_COLOR) if small is None else small
             noted = note and time.perf_counter() < note_until
             bar = np.full((32, small.shape[1], 3), (40, 90, 30) if noted else (90, 50, 20) if behind else (28, 18, 13), np.uint8)
             cv2.putText(bar, note if noted else KEYS, (12, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1, cv2.LINE_AA)
@@ -1228,7 +1255,7 @@ class BallTracker:
                     # Letting the window shrink the picture takes twice as long
                     small = cv2.resize(processed_frame, None, fx=shrink, fy=shrink)
                     replay.append(cv2.imencode(".jpg", small, [cv2.IMWRITE_JPEG_QUALITY, 85])[1])
-                    show_picture()
+                    show_picture(small)
             
             if not show:
                 continue
@@ -1330,7 +1357,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Track the ball in a volleyball video")
     parser.add_argument("video", nargs="?", default="tests/ex1.mp4")
     parser.add_argument("-o", "--output", help="save the annotated video here")
-    parser.add_argument("--court", action="store_true", help="click the 4 court corners first")
+    parser.add_argument("--court", action="store_true", help="find or click the 4 court corners again")
     parser.add_argument("--no-show", action="store_true", help="run without a window")
     parser.add_argument("--setter", type=float, default=SPOT, metavar="M",
                         help="metres from the right sideline to the setter's spot (default: %(default)s)")
