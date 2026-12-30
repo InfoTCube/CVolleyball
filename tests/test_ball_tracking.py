@@ -6,7 +6,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "src"))
 import ball_tracking
-from ball_tracking import BallTracker, ball_height, contact, court_position, is_serve, kink_and_turn, order_corners, side_of, stripes, strongest, travel
+from ball_tracking import BallTracker, ball_height, contact, court_position, find_receiver, is_serve, kink_and_turn, order_corners, side_of, stripes, strongest, travel
 from rally import KINDS, Rally
 
 ball_tracking.load_model = lambda path: None  # these checks don't need the models
@@ -140,6 +140,21 @@ def test_helper():
     path[9] = (9, 90, 140, 25)
     exact, coarse = (np.abs(np.subtract(*contact(path, 7, times))).max() for times in ((), {9}))
     assert coarse < exact / 2
+
+
+def test_find_receiver():
+    corners = [[400, 1000], [1500, 1000], [1250, 450], [650, 450]]
+    foot = next(y for y in range(1000, 400, -1) if court_position(corners, (900, y))[1] > 14)
+    net = next(y for y in range(1000, 400, -1) if court_position(corners, (900, y))[1] > 9)
+    receiver, blocker = (870, foot - 130, 930, foot), (880, net - 250, 970, net)
+    ball = 900, foot - 140
+    assert find_receiver(corners, [(0, [(blocker, 0.9, False)])] * 3, *ball, "far") is None  # never the player in front
+    seen = [(-6, [(receiver, 0.6, False), (blocker, 0.9, False)]), (0, [(blocker, 0.9, False)]), (6, [(receiver, 0.7, False)])]
+    assert find_receiver(corners, seen, *ball, "far") == receiver  # hidden at the touch itself
+    other = tuple(v + d for v, d in zip(receiver, (70, 0, 70, 0)))
+    assert find_receiver(corners, [(0, [(receiver, 0.8, False), (other, 0.8, False)])] * 3, 930, ball[1], "far") is None  # can't tell
+    low = [(0, [((860, 500, 940, 700), 0.9, False), ((800, 660, 900, 860), 0.8, False)])] * 3
+    assert find_receiver(corners, low, 900, 690, "near") == (800, 660, 900, 860)  # not the one with the ball at their feet
 
 
 def test_video_ends_after_reception():

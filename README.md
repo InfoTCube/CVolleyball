@@ -1,7 +1,13 @@
+![CVolleyball - open source volleyball analytics](CVolleyball.jpeg)
+
 # CVolleyball - Automated Volleyball Reception Analysis System
 
 ## 📌 Overview
 Goal of this program is to automate the technical assessment of volleyball reception by analyzing video footage. Its core function is to objectively evaluate the quality and effectiveness of a player's reception based on computer vision analysis of ball trajectory, player positioning, and timing.
+
+![Seven receptions with the grade and who received](examples/players.gif)
+
+*The live view: each reception is graded, and the program finds who received and reads the number on their shirt. The receptions were picked from five matches where this worked. The names were typed in, everything else was found automatically. The overpass was found in the processor mode; on the graphics chip the hit after it is missed.*
 
 ![Six receptions graded, from perfect to an overpass](examples/receptions.gif)
 
@@ -13,10 +19,12 @@ Goal of this program is to automate the technical assessment of volleyball recep
 
 ## ✅ What works now
 - **Ball tracking in real time on a laptop:** 25 to 34 FPS on 1080p video, using the graphics built into the processor (Ryzen 5 PRO 4650U). A 3-minute match played at 30 FPS with the live view open.
-- **Live reception view:** 0.8 s behind the video, it shows the pass in the air, where it lands between the zones, its grade and distance, and all grades so far for each side.
+- **Live reception view:** 1.1 s behind the video, it shows the pass in the air, where it lands between the zones, its grade and distance, and all grades so far for each side.
 - **Touch counting:** each rally starts at the serve, then every touch and bounce is counted.
 - **Touch types:** serve, reception, set, attack, bump, block and floor.
 - **Who touched it:** the player at the ball is found with one zoomed-in look per touch.
+- **Who received:** looked for again in 9 pictures around the touch, as blockers often hide them, and marked with a ring. In the marked clips someone was found in 15 of 18 receptions on the near side and 15 of 24 on the far side; by eye most of them are right.
+- **Shirt numbers of near-side receivers:** shown only when clear. In a check with 15 players, whose clips were also used to choose how clear, 7 were read, all correctly, and 8 left out. No squad list is needed. Not on the far side yet.
 - **Which team:** near or far side, from where the player stands relative to the net. Needs the court corners (`--court`).
 - **Reception grades:** `#` perfect, `+` positive, `!` neutral, `-` poor, `/` over the net, `=` point lost. Every reception found gets a grade; a `?` marks a best guess, when the ball was not seen well enough. A summary for each side is printed at the end. Needs the court corners.
 - **Difficult footage:** handles the ball leaving the picture, spare balls held by ball kids, and interlaced video.
@@ -34,7 +42,7 @@ Of 39 receptions graded by hand in these clips, the program found 37. It was sur
 
 The model started from `yolo11n-volleyball.pt` in [jadidimohammad/volleyball-tracking](https://github.com/jadidimohammad/volleyball-tracking), trained on the "Volleyvision" dataset (~17,000 images). It was then retrained in two rounds on 1,083 labelled frames from this kind of footage. On 251 held-out frames, many picked because the ball is hard to see, its precision is 0.84 and its recall 0.70.
 
-Players are found with the standard `yolo11n.pt` from [Ultralytics](https://github.com/ultralytics/ultralytics).
+Players are found with the standard `yolo11n.pt` from [Ultralytics](https://github.com/ultralytics/ultralytics). Shirt numbers are read by two models that must agree: the text reader of [PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR), converted by [RapidOCR](https://github.com/RapidAI/RapidOCR), and a small one trained on made-up shirts with `python tools/train_shirts.py`. For now this works on Windows only.
 
 The touch counter is tuned for a fixed camera behind the court, at 1080p. The frame rate is read from the video; from about 45 FPS up only every 2nd, 3rd, ... frame is used, so about 30 a second.
 
@@ -58,7 +66,7 @@ Run the main analysis script, specifying the path to your volleyball video.
 ```bash
 python src/ball_tracking.py path/to/video.mp4
 ```
-Options: `-o out.mp4` saves the annotated video, `--court` lets you click the 4 court corners (saved next to the video, needed to tell the teams apart and to grade receptions), `--no-show` runs without a window. `--setter 3.25` sets the setter's spot, in metres from the right sideline, and `--zones 1.25 2.75 4.5` how far from it a pass is still perfect, positive and neutral. `--fps 50` sets the frame rate if the file states a wrong one. On Windows the models run on the graphics chip if it is fast enough, together with a second ball model, [VballNet](https://github.com/asigatchov/fast-volleyball-tracking-inference), which looks at 9 frames at once and helps out when the ball is lost. Otherwise only our own model runs, on the processor. The first run converts the models, which takes a moment.
+Options: `-o out.mp4` saves the annotated video, `--court` lets you click the 4 court corners (saved next to the video, needed to tell the teams apart and to grade receptions), `--no-show` runs without a window. `--setter 3.25` sets the setter's spot, in metres from the right sideline, and `--zones 1.25 2.75 4.5` how far from it a pass is still perfect, positive and neutral. To show names, put them in `video.players.json` next to `video.mp4`: `{"near": {"9": "Ngapeth"}, "far": {}}`. `--fps 50` sets the frame rate if the file states a wrong one. On Windows the models run on the graphics chip if it is fast enough, together with a second ball model, [VballNet](https://github.com/asigatchov/fast-volleyball-tracking-inference), which looks at 9 frames at once and helps out when the ball is lost. Otherwise only our own model runs, on the processor. The first run converts the models, which takes a moment.
 
 ### Improving ball detection
 ```bash
@@ -74,6 +82,7 @@ Then open `tools/train_colab.ipynb` in [Google Colab](https://colab.research.goo
 ```bash
 python tests/test_ball_tracking.py
 python tests/test_reception.py
+python tests/test_shirts.py
 python tests/test_tools.py
 python tools/score_touches.py   # touch counter against the hand-marked clips
 ```
@@ -83,7 +92,7 @@ Most important first. Frame numbers are from the hand-marked clips.
 1. **Blocks:** often missed. The hit and the block are 1 to 4 frames apart and look like one touch.
 2. **Missed attacks and serves:** gentle hits barely bend the ball's path, and a serve straight at the camera hardly moves sideways, so some are found about 10 frames late.
 3. **Lost ball:** some fast attacks are missed because the ball is not detected (Poznań 688 and 692). More labelled frames of fast balls near the net should help.
-4. **Wrong player:** the box can be around someone standing in front of the one who touched the ball, even when the team is right. This has to work before counting statistics per player.
+4. **Shirt numbers:** about half of the near-side numbers are not clear enough to show, and on the far side the net and blockers are in the way. For touches other than receptions the player can still be the wrong one.
 5. **Overhand or underhand:** a high bump can be called a set (Radom 392, Poznań 639). Seeing the arms (pose detection) would settle it.
 6. **End of a rally:** many false touches come when the ball is already dead, because the last bounce was missed or called something else. Who won the rally is not known yet either.
 7. **Court corners:** have to be clicked once per video.

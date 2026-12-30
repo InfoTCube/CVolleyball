@@ -1,5 +1,6 @@
 """Loads the models, on the graphics chip if there is a good enough one (Windows only), else on the processor."""
 from pathlib import Path
+from threading import Lock
 from time import perf_counter
 from types import SimpleNamespace
 
@@ -14,6 +15,8 @@ except ImportError:  # only installed on Windows
 
 MODEL_SIZE = (384, 640)  # height, width; 16:9-ish so no compute is wasted on padding
 SLOW = 0.035  # seconds; a graphics chip slower than this per picture is no better than the processor
+
+CHIP = Lock()  # the driver crashes when two threads use the graphics chip at once
 
 HELPER = Path(__file__).parents[1] / "models" / "vballnet.onnx"
 HELPER_FRAMES = 9  # it looks at this many at once
@@ -32,7 +35,11 @@ def on_graphics_chip(path, shape):
     try:
         session = onnxruntime.InferenceSession(str(path), options, providers=["DmlExecutionProvider"])
         name = session.get_inputs()[0].name
-        run = lambda x: session.run(None, {name: x})[0]
+
+        def run(x):
+            with CHIP:
+                return session.run(None, {name: x})[0]
+
         run(np.zeros(shape, np.float32))  # compile now, not on frame 1
     except Exception as error:  # no usable chip or driver
         print(f"The graphics chip can't run {Path(path).name}, so the processor does: {error}")

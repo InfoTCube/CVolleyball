@@ -7,17 +7,18 @@ from itertools import islice
 from math import ceil, dist
 from pathlib import Path
 from queue import Empty, Queue
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 from types import SimpleNamespace
 
 import cv2
 import numpy as np
 from ultralytics import YOLO
 
-from models import HELPER_FRAMES, MODEL_SIZE, load_helper, load_model
+from models import HELPER_FRAMES, MODEL_SIZE, load_helper, load_model, onnxruntime
 from overlay import Overlay
 from rally import Rally
 from reception import FPS, SPOT, ZONES, grade, summary
+from shirts import UPPER, NumberReader
 
 # Possible touches; rally.py decides which are real
 # "Frames" here are 1/30 s, whatever the frame rate of the video: see BallTracker.set_fps.
@@ -30,6 +31,13 @@ TOUCH_SPACING = 4  # frames between possible touches; an attack and its block ar
 TOUCH_CONTEXT = 12  # frames looked at on each side to pick the strongest ones
 MAX_SPEED = 110  # px/frame; anything faster is the tracker switching to another ball
 LOW_CONFIDENCE = 0.1  # enough for a detection right where the ball should be
+DELAY = 32  # frames between reading a picture and showing it; enough to find who received
+FOLLOW = range(-12, 19, 3)  # frames from a reception in which its player is followed, to read the number
+LOOKS = range(-8, 9, 2)  # frames from a reception to look for its player
+WINDOW = "CVolleyball"
+LOGO = Path(__file__).parents[1] / "CVolleyball.jpeg"
+LOGO_TIME = 2  # seconds at the start of a saved video
+FADE = 1  # seconds in which it disappears into the first pictures
 MISSING = 2  # frames without the ball before the helper is asked, which takes as long as 4 pictures
 HELPER_WEIGHT = 0.3  # of its less exact positions, when timing a touch
 HELPED_BONUS = -0.5  # for rally.py: more of the ball is seen, so more looks like a touch
@@ -81,7 +89,7 @@ def read_frames(cap, step=1):
                 frames.get_nowait()  # unblock a waiting put()
         except Empty:
             pass
-        thread.join()
+        thread.join(5)  # never ends if the program is closing after an error
         cap.release()
 
 
@@ -92,6 +100,23 @@ def stripes(frame, earlier):
     moving = np.abs(line - before[1:-1]) > 25
     striped = (np.abs(above - line) > 25) & (np.abs(below - line) > 25) & (np.abs(above - below) < 12)
     return (striped & moving).sum() / max(moving.sum(), 1)
+
+
+def logo(width, height):
+    """The logo in the middle of a picture of this size."""
+    image = cv2.imread(str(LOGO))
+    scale = min(width / image.shape[1], height / image.shape[0])
+    image = cv2.resize(image, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    down, right = height - image.shape[0], width - image.shape[1]
+    return cv2.copyMakeBorder(image, down // 2, down - down // 2, right // 2, right - right // 2, cv2.BORDER_CONSTANT, value=image[0, 0].tolist())
+
+
+def show_logo():
+    """Open the window with the logo, which stays until the first picture is ready."""
+    cv2.namedWindow(WINDOW, cv2.WINDOW_AUTOSIZE)
+    cv2.moveWindow(WINDOW, 20, 10)
+    cv2.imshow(WINDOW, logo(1280, 720))
+    cv2.waitKey(50)
 
 
 def court_file(video_path):
@@ -247,6 +272,45 @@ def side_of(corners, box, shirt, seen):
     return float(np.clip(2 * (far - near) / max(far + near, 1), -1, 1))
 
 
+def find_receiver(corners, sightings, x, y, team):
+    """The box of whoever of this team received at (x, y), or None if that is not clear.
+
+    On the far side blockers often hide them at the touch itself, so everyone seen around it is added up by where they are.
+    sightings: [(frames from the touch, [(box, confidence, whether the picture cuts their feet off), ...]), ...]
+    """
+    places = []  # [(score, box), ...] of the same person
+    seen = []
+    feet = [[court_position(corners, ((box[0] + box[2]) / 2, box[3])) for box, _, _ in people] for _, people in sightings]
+    # Blockers hardly move, so those of all pictures count in each
+    front = [box for (_, people), spots in zip(sightings, feet) for (box, confidence, cut), (_, v) in zip(people, spots)
+             if confidence > 0.5 and (cut or v < 11)]
+    for (away, people), spots in zip(sightings, feet):
+        for (box, confidence, cut), (u, v) in zip(people, spots):
+            left, top, right, bottom = box
+            hidden = max((max(0, min(right, b[2]) - max(left, b[0])) * max(0, min(bottom, b[3]) - max(top, b[1]))
+                          for b in front), default=0)
+            if not -3 < u < 12 or y > top + 0.75 * (bottom - top):
+                continue  # nobody receives with the ball at their feet
+            if team == "near" and not -4 < v < NET or team == "far" and (
+                    cut or not 11 <= v < 25 or hidden > 0.8 * (right - left) * (bottom - top)):
+                continue  # on the other side, or just a part of the player in front
+            height = max(bottom - top, 110)  # often only the upper body is seen
+            distance = np.hypot(max(left - x, 0, x - right), max(top - y, 0, y - bottom) / 2) / height
+            seen.append((confidence * np.exp(-(distance / 0.35) ** 2) * (1 - 0.04 * abs(away)), box))
+    for score, box in sorted(seen, key=lambda one: -one[0]):
+        for place in places:
+            best = place[0][1]
+            if np.hypot((box[0] + box[2] - best[0] - best[2]) / 2, box[1] - best[1]) < 0.45 * max(best[3] - best[1], 110):
+                place.append((score, box))
+                break
+        else:
+            places.append([(score, box)])
+    totals = sorted(((sum(score for score, _ in place), place[0][1]) for place in places), reverse=True)
+    if not totals or totals[0][0] < 0.8 or len(totals) > 1 and totals[0][0] < 1.6 * totals[1][0]:
+        return None
+    return totals[0][1]
+
+
 def touch_features(before, after, y, size, player, inside, height_signs=(0.8, 0.2)):
     """What rally.py judges a possible touch by. After changing this, run tools/train_rally.py.
 
@@ -302,10 +366,16 @@ class BallTracker:
         self.receptions = {}  # frame: (team, a future of what grade gives)
         self.grading = ThreadPoolExecutor(1)  # takes up to a second or two, so off the main loop
         self.graded = {}  # what has been graded already
+        self.receivers = {}  # (frame, team) of a reception: a future of the player's box or None
+        self.numbers = {}  # the same: a future of the number on their shirt or None
+        self.names = {}  # {"near": {"9": "Ngapeth", ...}, "far": {...}}, if known
+        self.number_reader = NumberReader() if onnxruntime else None
+        self.looking = ThreadPoolExecutor(1)
+        self.person_lock = Lock()  # the model can only look at one picture at a time
         self.story = []  # (frame, type, team) of each touch
         # Shirt colours seen on each side of the net; short, so it follows a change of ends
         self.shirts = {"near": deque(maxlen=100), "far": deque(maxlen=100)}
-        self.frames = deque(maxlen=25)  # (time, image); touches are judged 19 frames late, and shown 24 late
+        self.frames = deque(maxlen=DELAY + 1)  # (time, image); touches are judged 19 frames late
         
         # Ball tracking
         self.ball_history = {
@@ -348,7 +418,7 @@ class BallTracker:
         if abs(self.tick - 1) < 0.01:  # 29.97
             self.tick = 1
         self.recent = deque(maxlen=round(MEMORY / self.tick))
-        self.frames = deque(maxlen=ceil(24 / self.tick) + 1)
+        self.frames = deque(maxlen=ceil(DELAY / self.tick) + 1)
         self.MAX_MISSED_FRAMES = round(10 / self.tick)
         self.MAX_OUT_FRAMES = round(90 / self.tick)
 
@@ -641,7 +711,54 @@ class BallTracker:
             player = min(reach, key=lambda person: 3 * person[0] - 1.2 * person[1] * toward, default=None)
             self.contacts.append((kind, player[2] if player else None))
         self.story = [(touch["frame"], kind, team) for touch, kind, team in story]
+        self.find_receivers()
         self.grade_receptions()
+
+    def find_receivers(self):
+        for frame, kind, team in self.story:
+            if kind != "reception" or not team or (frame, team) in self.receivers:
+                continue
+            _, x, y, _ = min(self.path, key=lambda point: abs(point[0] - frame))
+            crops = []
+            for time, image in self.frames:
+                if any(abs(time - frame - look) <= self.tick / 2 for look in LOOKS):
+                    crop, corner = self.crop_around(image, x, y, *((800, 480) if team == "near" else (480, 340)))
+                    crops.append((time - frame, crop.copy(), corner))  # the picture itself will be drawn on
+            self.receivers[frame, team] = receiver = self.looking.submit(self.look_again, crops, x, y, team)
+            if team == "near" and self.number_reader:  # on the far side the net and blockers are in front of it
+                wide = [(time - frame, *self.crop_around(image, x, y, 1100, 700)) for time, image in self.frames
+                        if any(abs(time - frame - look) <= self.tick / 2 for look in FOLLOW)]
+                wide = [(away, crop.copy(), corner) for away, crop, corner in wide]
+                self.numbers[frame, team] = self.looking.submit(self.read_number, receiver, wide)
+
+    def look_again(self, crops, x, y, team):
+        sightings = []
+        for away, crop, (x0, y0) in crops:
+            found = self.people_in(crop, 0.15)
+            sightings.append((away, [((a + x0, b + y0, c + x0, d + y0), float(confidence), d > crop.shape[0] - 4)
+                                     for (a, b, c, d), confidence in zip(found.xyxy.tolist(), found.conf)]))
+        return find_receiver(self.court_corners, sightings, x, y, team)
+
+    def read_number(self, receiver, crops):
+        """The number of the player in this box at the touch, followed through the pictures before and after it."""
+        box = receiver.result()
+        if not box:
+            return None
+        shirts = []
+        for later in (False, True):
+            left, top, right, bottom = box
+            for away, crop, (x0, y0) in sorted((c for c in crops if (c[0] > 0) == later), key=lambda c: abs(c[0])):
+                around, (x1, y1) = self.crop_around(crop, int((left + right) / 2 - x0), int(top + 60 - y0), 640, 480)
+                people = self.people_in(around, 0.25).xyxy.tolist()
+                people = [(a + x0 + x1, b + y0 + y1, c + x0 + x1, d + y0 + y1) for a, b, c, d in people]
+                size = max(bottom - top, 110)
+                moved = [np.hypot((p[0] + p[2] - left - right) / 2, p[1] - top) / size for p in people]
+                if not moved or min(moved) > 0.35:
+                    continue  # hidden for a moment
+                left, top, right, bottom = people[int(np.argmin(moved))]
+                if round(away / 3) % 2 == 0:
+                    shirts.append(crop[max(int(top - y0), 0):int(top - y0 + UPPER * (bottom - top)), max(int(left - x0), 0):int(right - x0)])
+        return self.number_reader.read([shirt for shirt in shirts if min(shirt.shape[:2]) > 20])
 
     def grade_receptions(self):
         """Grade each reception by where the next touch is; again if the story has changed."""
@@ -706,14 +823,9 @@ class BallTracker:
         time, image = min(self.frames, key=lambda frame: abs(frame[0] - number), default=(0, None))
         if image is None or abs(time - number) > self.tick:
             return []
-        height, width = image.shape[:2]
-        w, h = min(800, width), min(480, height)
-        x0 = min(max(x - w // 2, 0), width - w)
-        y0 = min(max(y - h // 3, 0), height - h)  # more room below: the player is under the ball
-        crop = image[y0:y0 + h, x0:x0 + w]
-        if self.striped_frames >= 3:
-            crop = cv2.resize(crop[::2], (w, h))
-        found = self.person_model(crop, imgsz=MODEL_SIZE, classes=[0], conf=0.25, verbose=False)[0].boxes
+        crop, (x0, y0) = self.crop_around(image, x, y, 800, 480)
+        h = crop.shape[0]
+        found = self.people_in(crop, 0.25)
         boxes = [[int(a) + x0, int(b) + y0, int(c) + x0, int(d) + y0] for a, b, c, d in found.xyxy.tolist()]
         shirts = [shirt_colour(image, box) for box in boxes]
         if self.court_corners:
@@ -731,6 +843,18 @@ class BallTracker:
             people.append((float(distance), side, box))
         return sorted(people)
 
+    def crop_around(self, image, x, y, w, h):
+        height, width = image.shape[:2]
+        w, h = min(w, width), min(h, height)
+        x0 = min(max(x - w // 2, 0), width - w)
+        y0 = min(max(y - h // 3, 0), height - h)  # more room below: the player is under the ball
+        crop = image[y0:y0 + h, x0:x0 + w]
+        return cv2.resize(crop[::2], (w, h)) if self.striped_frames >= 3 else crop, (x0, y0)
+
+    def people_in(self, crop, confidence):
+        with self.person_lock:
+            return self.person_model(crop, imgsz=MODEL_SIZE, classes=[0], conf=confidence, verbose=False)[0].boxes
+
     def process_frame(self, frame):
         self.frame_count += 1
         
@@ -743,7 +867,7 @@ class BallTracker:
             self.grade_receptions()
 
     def pictures(self, frames):
-        """Track the ball in these frames and draw on them; each comes 0.8 s late, when its touches are known."""
+        """Track the ball in these frames and draw on them; each comes 1.1 s late, when its touches are known."""
         overlay, drawing, drawn = Overlay(self), ThreadPoolExecutor(1), None
 
         def draw(known, image, number):
@@ -757,7 +881,8 @@ class BallTracker:
                 drawn = None
             if len(self.frames) == self.frames.maxlen:
                 number, image = self.frames.popleft()  # not looked at any more, so it can be drawn on
-                known = SimpleNamespace(**{**vars(self), "path": list(self.path), "receptions": dict(self.receptions)})
+                known = SimpleNamespace(**{**vars(self), "path": list(self.path), "receptions": dict(self.receptions),
+                                           "receivers": dict(self.receivers), "numbers": dict(self.numbers)})
                 drawn = drawing.submit(draw, known, image, number)
         if drawn:
             yield drawn.result()
@@ -798,16 +923,22 @@ class BallTracker:
             cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
         if court_file(video_path).exists():
             self.court_corners = json.loads(court_file(video_path).read_text())
+        names = Path(video_path).with_suffix(".players.json")
+        if names.exists():
+            self.names = json.loads(names.read_text(encoding="utf-8"))
 
         frames = self.watch(cap, fps)
         shown_fps = FPS / self.tick
         if self.step > 1:
             print(f"Using 1 of every {self.step} frames, {shown_fps:.1f} per second")
 
+        title, fade = logo(width, height), 1  # how much of the logo is still seen
         if output_path:
             writer = ThreadPoolExecutor(1)  # encoding is slow, keep it off the main loop
             fourcc = cv2.VideoWriter_fourcc(*'mp4v')
             out = cv2.VideoWriter(output_path, fourcc, shown_fps, (width, height))
+            for _ in range(round(LOGO_TIME * shown_fps)):
+                writer.submit(out.write, title)
         
         paused = False
         pictures = self.pictures(frames)
@@ -816,9 +947,6 @@ class BallTracker:
         paused_time = 0
         due = 0  # when to show the next picture, so a fast computer doesn't play the video too fast
         shrink = min(1, 1280 / width, 720 / height)  # fits a laptop screen
-        if show:
-            cv2.namedWindow("Ball Tracking", cv2.WINDOW_AUTOSIZE)
-            cv2.moveWindow("Ball Tracking", 20, 10)
         start = time.perf_counter()
         
         while True:
@@ -827,6 +955,9 @@ class BallTracker:
                 if processed_frame is None:
                     break
                 upcoming = tracking.submit(next, pictures, None)
+                fade -= 1 / (FADE * shown_fps)
+                if fade > 0:
+                    processed_frame = cv2.addWeighted(title, fade, processed_frame, 1 - fade, 0)
 
                 if output_path:
                     writer.submit(out.write, processed_frame)
@@ -835,7 +966,7 @@ class BallTracker:
                     time.sleep(max(0, due - time.perf_counter()))
                     due = max(due, time.perf_counter() - 1) + 1 / shown_fps  # up to a second late can be caught up
                     # Letting the window shrink the picture takes twice as long
-                    cv2.imshow("Ball Tracking", cv2.resize(processed_frame, None, fx=shrink, fy=shrink))
+                    cv2.imshow(WINDOW, cv2.resize(processed_frame, None, fx=shrink, fy=shrink))
             
             if not show:
                 continue
@@ -918,7 +1049,9 @@ if __name__ == "__main__":
     if not 0 < args.zones[0] < args.zones[1] < args.zones[2]:
         parser.error("--zones must grow, for example: --zones 1.25 2.75 4.5")
 
-    tracker = BallTracker()
+    if not args.no_show:
+        show_logo()
+    tracker = BallTracker()  # takes a few seconds
     tracker.setter_spot, tracker.zones = args.setter, args.zones
     tracker.run_tracking(args.video, args.output, show=not args.no_show,
                          pick_corners=args.court, fps=args.fps)

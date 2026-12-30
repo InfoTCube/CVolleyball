@@ -8,6 +8,8 @@ from reception import POSITIVE, camera_matrix, to_pixels
 GRADES = {"#": ("Perfect", (52, 211, 120)), "+": ("Positive", (250, 204, 60)), "!": ("Neutral", (251, 146, 60)),
           "-": ("Poor", (248, 92, 92)), "/": ("Overpass", (178, 130, 255)), "=": ("Lost", (248, 92, 92))}  # RGB
 WHITE, DIM, DARK = (255, 255, 255), (160, 170, 185), (13, 18, 28)
+ZOOM = 0.7  # of the cards at the bottom left, drawn at full size
+GRADE_PLACE, PLAYER_PLACE = (40, 879), (586, 879)
 SERVED, PENDING, FLIGHT, CARD = 45, 115, 60, 150  # 1/30 s; how long each stays in the picture
 
 
@@ -23,14 +25,14 @@ class Overlay:
         self.tracker = tracker
         self.cards = {}  # place: (what it shows, colours times opacity, the rest of the opacity)
 
-    def paste(self, frame, place, shows, size, paint):
+    def paste(self, frame, place, shows, size, paint, zoom=1):
         """Put a card at a place given for a 1920x1080 picture; paint(draw, *shows) draws its inside."""
         if self.cards.get(place, (None,))[0] != shows:
             image = Image.new("RGBA", size)
             draw = ImageDraw.Draw(image, "RGBA")
             draw.rounded_rectangle((0, 0, size[0] - 1, size[1] - 1), 22, fill=(*DARK, 215), outline=(255, 255, 255, 45), width=2)
             paint(draw, *shows)
-            scale = frame.shape[0] / 1080
+            scale = zoom * frame.shape[0] / 1080
             card = cv2.resize(np.asarray(image), None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
             opacity = np.repeat(card[..., 3:], 3, axis=2)
             self.cards[place] = shows, cv2.multiply(card[..., 2::-1], opacity, scale=1 / 255), 255 - opacity
@@ -63,14 +65,21 @@ class Overlay:
                     self.draw_flight(frame, mark, flight)
                 self.paste(frame, (1530, 650), (team, mark, tuple(map(tuple, np.round(flight[:, :2], 2)))), (350, 390), self.paint_court)
             peak = None if flight is None or len(flight) < 2 else round(float(flight[:, 2].max()), 1)
-            self.paste(frame, (40, 810), (mark, sure, metres and round(metres, 1), peak, team), (760, 230), self.paint_grade)
+            self.paste(frame, GRADE_PLACE, (mark, sure, metres and round(metres, 1), peak, team), (760, 230), self.paint_grade, ZOOM)
+            number = tracker.numbers.get((start, team))
+            if number and number.done() and number.result():
+                name = tracker.names.get(team, {}).get(str(number.result()), "")
+                self.paste(frame, PLAYER_PLACE, (number.result(), name), (280, 230), self.paint_player, ZOOM)
         elif kind == "reception" and start not in graded and now - start < PENDING:
             self.draw_zones(frame, team)
             self.paste(frame, (1530, 650), (team, None, ()), (350, 390), self.paint_court)
-            self.paste(frame, (40, 810), ("Pass in the air", f"Reception, {team} side", int(now - start) // 5 % 3), (760, 230), self.paint_waiting)
+            self.paste(frame, GRADE_PLACE, ("Pass in the air", f"Reception, {team} side", int(now - start) // 5 % 3), (760, 230), self.paint_waiting, ZOOM)
         elif kind == "serve" and now - start < SERVED:
-            self.paste(frame, (40, 810), ("Serve", "Reception coming", int(now - start) // 5 % 3), (760, 230), self.paint_waiting)
+            self.paste(frame, GRADE_PLACE, ("Serve", "Reception coming", int(now - start) // 5 % 3), (760, 230), self.paint_waiting, ZOOM)
 
+        for (reception, team), box in tracker.receivers.items():
+            if -4 <= now - reception <= 12 and (reception, "reception", team) in touches and box.done() and box.result():
+                self.draw_receiver(frame, box.result())
         marks = tuple(tuple(result[::3] for team, result, _ in graded.values() if team == side) for side in ("near", "far"))
         self.paste(frame, (40, 40), marks, (900, 164), self.paint_marks)
         return frame
@@ -85,6 +94,11 @@ class Overlay:
         for number, x, y, size in path[-1:]:
             if number == now:
                 cv2.circle(frame, (x, y), int(size / 2 + 8 * scale), (60, 230, 255), max(2, round(4 * scale)), cv2.LINE_AA)
+
+    def draw_receiver(self, frame, box):
+        left, _, right, bottom = map(int, box)
+        size = (right - left) // 2, max((right - left) // 7, 3)
+        cv2.ellipse(frame, ((left + right) // 2, bottom), size, 0, 0, 360, (255, 255, 255), max(2, round(4 * frame.shape[0] / 1080)), cv2.LINE_AA)
 
     def pixels(self, frame, points):
         matrix = camera_matrix(self.tracker.court_corners, frame.shape[1], frame.shape[0])
@@ -144,6 +158,17 @@ class Overlay:
                 else "Straight back over the net" if mark == "/" else "Nobody reached the pass")
         draw.text((232, 134), text, font=font(34, False), fill=WHITE, anchor="lm")
         draw.text((232, 180), "Not sure, the ball was partly hidden" if not sure else f"Pass peaked at {peak:.1f} m" if peak else f"Reception, {team} side", font=font(30, False), fill=DIM, anchor="lm")
+
+    def paint_player(self, draw, number, name):
+        """Who received: a shirt with their number, and the name if it is known."""
+        shirt = [(105, 24), (140, 42), (175, 24), (232, 56), (212, 96), (190, 86), (190, 162), (90, 162), (90, 86), (68, 96), (48, 56)]
+        draw.polygon(shirt, fill=(238, 242, 248))
+        draw.line([*shirt, shirt[0]], fill=(238, 242, 248), width=10, joint="curve")
+        draw.text((140, 102), str(number), font=font(82), fill=DARK, anchor="mm")
+        size = 36
+        while name and draw.textlength(name, font=font(size)) > 250:
+            size -= 2
+        draw.text((140, 198), name or "Received", font=font(size, bool(name)), fill=WHITE if name else DIM, anchor="mm")
 
     def paint_court(self, draw, team, mark, flight):
         """The receiving half from above, facing the same way as the video."""
