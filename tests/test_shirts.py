@@ -6,7 +6,7 @@ import cv2
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "src"))
-from shirts import CLEAR, WIDE, Follower, NumberReader, clearest, who_waits
+from shirts import CLEAR, WIDE, Follower, NumberReader, clearest, liberos, who_waits
 
 
 def test_read():
@@ -60,6 +60,12 @@ def test_who_waits():
     (_, sure), *_ = who_waits(rallies + [[seen(7, 17)]])
     assert sure < 1  # could be either
     assert [n for n, _ in who_waits(rallies + [[seen(10), seen(17), seen(18)]] * 4)] == [10, 17, 18]  # substituted
+    dark, purple = np.array([50, 130, 124]), np.array([50, 138, 112])
+    odd = liberos([[dark, dark, purple], [purple, dark, dark], [dark, purple], [dark, dark + 2, dark], []])
+    assert odd == [2, 0, 1, None, None]
+    rallies = [[seen(7), seen(17), seen(18)], [seen(18), seen(17), seen(7)], [seen(7, 17), seen(7, 17, 18)]]
+    assert who_waits(rallies, odd=odd[:3])[1][0] == 18  # the libero again
+    assert clearest(seen(77, 13), [13, 17])[0] == 13
     assert [n for n, _ in who_waits([[seen(77, 13), seen(21)]], [13, 17, 21])] == [13, 21] and who_waits(rallies + [[]]) == []
 
 

@@ -20,7 +20,7 @@ from models import HELPER_FRAMES, MODEL_SIZE, load_helper, load_model, onnxrunti
 from overlay import Overlay, table_picture
 from rally import SERVE_FLIGHT, SIDES, Rally
 from reception import FPS, SPOT, TEAMS, ZONES, grade, per_player, summary
-from shirts import AT_TOUCH, BEFORE_SERVE, MOST, Follower, NumberReader, who_waits
+from shirts import AT_TOUCH, BEFORE_SERVE, CLEAR, MOST, SURE, Follower, NumberReader, clearest, liberos, who_waits
 
 # Possible touches; rally.py decides which are real
 # "Frames" here are 1/30 s, whatever the frame rate of the video: see BallTracker.set_fps.
@@ -496,7 +496,8 @@ class BallTracker:
         self.marked = []  # [(frame, what the program said, what the viewer said), ...], see mark
         self.receivers = {}  # (frame, team) of a reception: a future of the player's box or None
         self.numbers = {}  # the same: a Follower, whose number is None until it is clear
-        self.waited = {side: deque(maxlen=15) for side in SIDES}  # for each team, what was read on those who waited in the last rallies
+        self.waited = {side: deque(maxlen=15) for side in SIDES}  # for each team: (scores, shirt colours) of those who waited in the last rallies
+        self.libero = {}  # (frame, side) of a reception: what was read on the libero of that team
         self.kept = deque(maxlen=KEPT[1])  # (time, copy of the image), as the others are drawn on
         self.names = {}  # {"near": {"9": "Ngapeth", ...}, "far": {...}}, if known; by the side a team starts on
         self.team_names = TEAMS
@@ -934,16 +935,20 @@ class BallTracker:
                 if len(same or ()) < READ[side] and (scores := self.number_reader.read(image, found, BEFORE_SERVE[side])) is not None:
                     if same is None:
                         standing.append(same := [])
-                    same.append((away, found, scores))
+                    same.append((away, found, scores, shirt_colour(image, [int(edge) for edge in found])))
         standing = sorted((one for one in standing if len(one) >= 3), key=len, reverse=True)[:3]
-        scores = [[score for *_, score in one] for one in standing]
+        scores = [[score for *_, score, _ in one] for one in standing]
         team = self.team_at(frame, side)
-        self.waited[team].append(scores)
-        listed = who_waits(self.waited[team], self.known(frame, side))
+        self.waited[team].append((scores, [np.median([colour for *_, colour in one], axis=0) for one in standing]))
+        rallies, colours = zip(*self.waited[team])
+        odd = liberos(colours)
+        listed = who_waits(rallies, self.known(frame, side), odd)
+        if odd[-1] is not None:
+            self.libero[frame, side] = scores[odd[-1]]
         middle = (box[0] + box[2]) / 2 if box else x
         near = sorted((abs((one[-1][1][0] + one[-1][1][2]) / 2 - middle) / metre, i) for i, one in enumerate(standing))
         if near and near[0][0] < WAITED[0] and (len(near) < 2 or near[1][0] - near[0][0] > WAITED[1]):
-            follower.listed = listed[near[0][1]]
+            follower.listed, follower.libero = listed[near[0][1]], near[0][1] == odd[-1]
 
     def known(self, frame, side):
         """The numbers in the team, if they were given; one or two are just names, not the whole team."""
@@ -994,8 +999,17 @@ class BallTracker:
 
     def number_of(self, frame, side):
         """The number of who received then; None if it is not clear."""
-        follower = self.numbers.get((frame, side))
-        return follower and follower.best(self.known(frame, side))
+        follower, known = self.numbers.get((frame, side)), self.known(frame, side)
+        if follower and follower.libero:
+            # The same in all rallies, so a clear reading in one of them, such as after the change of ends, is enough for all
+            team = self.team_at(frame, side)
+            read = [(at[1], score) for at, scores in list(self.libero.items()) if self.team_at(*at) == team for score in scores]
+            for some in ([score for where, score in read if where == "near"], [score for _, score in read]):  # blurry ones only if needed
+                number, ahead = clearest(some, known) if some else (None, 0)
+                if ahead >= CLEAR["far"]:
+                    break
+            follower.listed = number, ahead - CLEAR["far"] + SURE
+        return follower and follower.best(known)
 
     def last_seen(self, shown):
         """(frame, whether the viewer added it) of the last reception by this time, or None."""

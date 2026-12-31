@@ -12,8 +12,9 @@ CLEAR = {"near": 2, "far": 5}  # how far ahead of the next best a number must be
 # Where to look for the number, see NumberReader.cut. Those who lean forward have it on one side
 WIDE, CLOSE = (0.38, 0.31, 0), (0.27, 0.28, 0)
 AT_TOUCH = {"near": (WIDE, CLOSE), "far": (WIDE,)}
-BEFORE_SERVE = {"near": ((0.27, 0.28, -0.07), (0.27, 0.28, 0.07)), "far": (WIDE,)}
+BEFORE_SERVE = {"near": ((0.27, 0.24, -0.07), (0.27, 0.24, 0.07)), "far": (WIDE,)}
 HALF = 3  # rallies after which an old one counts half as much for who receives
+ODD = 8  # how far a libero's shirt is from the usual colour of the team at least
 SURE = 1.5  # how much worse any other of the three must fit
 ENOUGH = 4, 2  # pictures, and how far above CLEAR, to stop reading
 MOST = 3  # pictures to read before the touch and after it; later ones are more often of somebody else
@@ -46,20 +47,35 @@ class NumberReader:
         return np.log(self.model.run(None, {"x": x.astype(np.float32)})[0][0, 1:] + 0.01)
 
 
-def clearest(scores):
+def clearest(scores, known=()):
     """(the best number, how far ahead it is) after these pictures: many poor ones can add up to a clear one."""
     score = np.sum(scores, axis=0) / np.sqrt(len(scores))
+    if known:
+        score = np.where(np.isin(np.arange(1, 100), known), score, score.min())
     best = int(np.argmax(score)) + 1
     # A picture that cuts off half of 17 shows a 7, which is no reason to doubt the 17
     return best, score[best - 1] - max(score[n - 1] for n in range(1, 100) if n != best and str(n) not in str(best))
 
 
-def who_waits(rallies, known=()):
+def liberos(rallies):
+    """Who is the libero in each of these rallies, None if unclear; each is a list of the shirt colours (LAB) of up to 3 players."""
+    everyone = [colour for colours in rallies for colour in colours]
+    if not everyone:
+        return [None] * len(rallies)
+    usual, found = np.median(everyone, axis=0), []  # at most one in three is a libero
+    for colours in rallies:
+        away = [np.hypot(*(colour - usual)[1:]) + abs(colour[0] - usual[0]) / 5 for colour in colours]  # how light it is depends on the place
+        *_, second, first = sorted([0, 0, *away])
+        found.append(away.index(first) if first > max(ODD, 1.5 * second) else None)
+    return found
+
+
+def who_waits(rallies, known=(), odd=()):
     """[(number, how sure), ...] for those who wait in the last of these rallies; each is a list of the scores of up to 3 players.
 
     Mostly the same three receive all the time, so take the three numbers that fit the last rallies best, each worn by one of them.
-    known: the numbers in the team, if given. How sure: how much worse it fits if that player wears another of the three,
-    or if the three are others.
+    known: the numbers in the team, if given. odd: from liberos, as they wear the same number each time and nobody else does.
+    How sure: how much worse it fits if that player wears another of the three, or if the three are others.
     """
     def fits(players):
         together = [np.sum(scores, axis=0) / np.sqrt(len(scores)) for scores in players]
@@ -68,18 +84,30 @@ def who_waits(rallies, known=()):
 
     if not rallies[-1]:
         return []
+    odd = odd or [None] * len(rallies)
+    weights = 0.5 ** (np.arange(len(rallies))[::-1] / HALF)  # who receives can be substituted
     fit = [fits(players) for players in rallies]
-    total = sum(0.5 ** (back / HALF) * one for back, one in enumerate(reversed(fit)))  # who receives can be substituted
+    total = sum(weight * one for weight, one in zip(weights, fit))
     likely = [n - 1 for n in known] if known else np.argsort(-total.sum(axis=0))[:14]
-    threes = np.array(list(combinations(likely, 3)))
-    ways = [threes[:, list(order)] for order in permutations(range(3))]
-    best = sum(0.5 ** (back / HALF) * np.max([one[range(3), way].sum(axis=1) for way in ways], axis=0) for back, one in enumerate(reversed(fit)))
-    without = {n: best.max() - max(best[(threes != n).all(axis=1)], default=-np.inf) for n in threes[np.argmax(best)]}
-    orders = list(permutations(threes[np.argmax(best)]))
-    scores = [fit[-1][range(3), order].sum() for order in orders]
-    top = int(np.argmax(scores))
-    return [(int(orders[top][i]) + 1, min(without[orders[top][i]], scores[top] - max(s for s, order in zip(scores, orders) if order[i] != orders[top][i])))
-            for i in range(len(rallies[-1]))]
+    threes = np.array([(*three[:i], *three[i + 1:], three[i]) for three in combinations(likely, 3) for i in range(3)])  # the libero last
+    orders = list(permutations(range(3)))
+
+    def each(one, libero):
+        """How well the three fit in each order, by three; the libero can only wear their number."""
+        return np.array([one[range(3), threes[:, order]].sum(axis=1) if libero is None or order[libero] == 2 else np.full(len(threes), -np.inf)
+                         for order in orders])
+
+    last = each(fit[-1], odd[-1])
+    best = sum(weight * each(one, libero).max(axis=0) for weight, one, libero in zip(weights, fit, odd))
+    three = threes[np.argmax(best)]
+    now = last[:, np.argmax(best)]
+    top, result = int(np.argmax(now)), []
+    for i in range(len(rallies[-1])):
+        number = three[orders[top][i]]
+        other = max(score for score, order in zip(now, orders) if order[i] != orders[top][i])
+        without = max(best[(threes != number).all(axis=1)], default=-np.inf)
+        result.append((int(number) + 1, min(best.max() - without, now[top] - other)))
+    return result
 
 
 class Follower:
@@ -94,6 +122,7 @@ class Follower:
         self.scores = {False: [], True: []}
         self.number = None
         self.listed = None  # (number, how sure) as one of the three receivers, from who_waits
+        self.libero = False
         self.done = False  # sure enough of it
 
     def best(self, known=()):
