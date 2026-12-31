@@ -5,7 +5,7 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "src"))
-from reception import COURT, camera_matrix, fly, grade, per_player, summary, to_pixels
+from reception import COURT, came_down, camera_matrix, count_serves, fly, grade, judge_serves, per_player, summary, to_pixels
 
 CORNERS = [(148, 997), (1743, 1001), (1243, 460), (540, 449)]  # tests/ex1.png
 
@@ -65,6 +65,23 @@ def test_per_player():
     assert (rows[0]["positive"], rows[0]["="], rows[0]["unsure"], rows[2]["positive"]) == ("50%", 1, 1, "")
 
 
+def test_serves():
+    story = [(100, "serve", "near"), (400, "serve", "far"), (440, "floor", None),  # nobody touched it and the others serve next
+             (700, "serve", "near"), (725, "reception", "far"), (1000, "serve", "near"), (1030, "reception", "far"), (1070, "set", "far"),
+             (1430, "reception", "near"),  # its serve was not seen
+             (1700, "serve", "near"), (1730, "floor", None)]
+    receptions = {725: ("far", "=", False), 1030: ("far", "+", True), 1430: ("near", "/", True)}
+    rows = judge_serves(story, receptions, {1700: "Error"})
+    assert rows == [(100, "near", "Error", True), (400, "far", "Error", True), (700, "near", "Ace", True), (1000, "near", "In play", True),
+                    (1430, "far", "Good", True), (1700, "near", "Error", True)]
+    assert count_serves([row[2:] for row in rows if row[1] == "near"]) == {
+        "Serves": 4, "Ace": 1, "Good": 0, "In play": 1, "Error": 2, "Unsure": 0}
+    assert judge_serves(story, receptions, {400: "Ace"})[1][2:] == ("Ace", False)  # the next server disagrees
+    assert judge_serves(story[:2], {}, {}, [400])[0][2:] == ("In play", False)  # a new set says nothing about the last point
+    assert [came_down(4, 17, "near"), came_down(4, 17.9, "near"), came_down(4, 19, "near"), came_down(4, 7, "near"), came_down(4, 7, "far")] == [
+        "Ace", None, "Error", "Error", "Ace"]
+
+
 def test_summary():
     assert summary([("#", True), ("+", False), ("-", True), ("!", True)]) == (
         "4 receptions, 50% positive, 25% perfect (# +? - !), 1 of them unsure")
@@ -76,4 +93,5 @@ if __name__ == "__main__":
     test_grade()
     test_summary()
     test_per_player()
+    test_serves()
     print("ok")

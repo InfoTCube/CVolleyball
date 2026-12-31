@@ -228,6 +228,8 @@ class Rally:
                     rallies.append((net, "other", None) if net else (touch, "floor", None))
                     playing = False
                     continue
+            if kind == "reception" and served is not None and touch["frame"] - served <= SERVE_FLIGHT:
+                team = SIDES[rallies[-1][2] == "near"]  # a serve always crosses the net, and its side is the surer one
             if kind in ("serve", "reception"):
                 playing = True
             elif i and touch["frame"] - story[i - 1][0]["frame"] >= SERVE_PAUSE:

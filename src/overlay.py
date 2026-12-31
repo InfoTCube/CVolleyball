@@ -204,8 +204,11 @@ class Overlay:
         draw.ellipse((x - 11, y - 11, x + 11, y + 11), fill=GRADES[mark][1], outline=WHITE, width=3)
 
 
-def table_picture(received, teams=TEAMS):
-    """What each player of both teams received, for the end of a match; received is as for per_player."""
+def table_picture(received, teams=TEAMS, served=None):
+    """What each player of both teams received and how the teams served, for the end of a match.
+
+    received: as for per_player. served: {team: count_serves}.
+    """
     image = Image.new("RGB", (1280, 720), DARK)
     draw = ImageDraw.Draw(image)
     draw.text((40, 44), "Receptions", font=font(36), fill=WHITE, anchor="lm")
@@ -218,13 +221,16 @@ def table_picture(received, teams=TEAMS):
         columns += [(mark, 415 + 33 * i, mark) for i, mark in enumerate(GRADES)]
         for key, x, title in columns:
             draw.text((left + x, 146), title, font=font(20 if key in GRADES else 15), fill=GRADES[key][1] if key in GRADES else DIM, anchor="mm")
-        # ponytail: room for 13 players a team, the ones with the fewest receptions are left out
+        # ponytail: room for 10 players a team, the ones with the fewest receptions are left out
         players = per_player(own)
-        for y, row in zip(range(180, 720, 36), together + players[:13]):
+        for y, row in zip(range(180, 720, 36), together + players[:10]):
             if row["number"] == "All":
                 draw.rounded_rectangle((left - 10, y - 17, left + 595, y + 17), 8, fill=(38, 52, 72))
             name = f"{row['number']}  {row['name']}" if row["name"] else str(row["number"]).capitalize()
             draw.text((left, y), name, font=fitting(draw, name, 20, 185), fill=WHITE, anchor="lm")
             for key, x, _ in columns:
                 draw.text((left + x, y), str(row[key] or "·"), font=font(18, False), fill=WHITE if row[key] else DIM, anchor="mm")
+        for i, (name, count) in enumerate((served or {}).get(side, {}).items()):
+            draw.text((left + 40 + 104 * i, 622), name, font=font(17), fill=DIM, anchor="mm")
+            draw.text((left + 40 + 104 * i, 660), str(count or "·"), font=font(26), fill=WHITE if count else DIM, anchor="mm")
     return np.asarray(image)[..., ::-1].copy()

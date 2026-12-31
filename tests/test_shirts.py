@@ -61,7 +61,7 @@ def test_who_waits():
     assert sure < 1  # could be either
     assert [n for n, _ in who_waits(rallies + [[seen(10), seen(17), seen(18)]] * 4)] == [10, 17, 18]  # substituted
     dark, purple = np.array([50, 130, 124]), np.array([50, 138, 112])
-    odd = liberos([[dark, dark, purple], [purple, dark, dark], [dark, purple], [dark, dark + 2, dark], []])
+    odd = liberos([[dark, dark, purple], [purple, dark, dark], [dark, purple], [dark, dark + 2, dark], []], ["near", "near", "far", "near", "far"])
     assert odd == [2, 0, 1, None, None]
     rallies = [[seen(7), seen(17), seen(18)], [seen(18), seen(17), seen(7)], [seen(7, 17), seen(7, 17, 18)]]
     assert who_waits(rallies, odd=odd[:3])[1][0] == 18  # the libero again

@@ -15,6 +15,10 @@ COURT = np.array([[0, 0], [9, 0], [9, 18], [0, 18]], dtype=np.float32)  # near-l
 SPOT = 3.25  # metres from the right sideline to the setter's spot
 ZONES = (1.25, 2.75, 4.5)  # metres from there that are still perfect, positive and neutral; the rest is poor
 POSITIVE = ("#", "+")
+SERVES = {"Ace": ("=",), "Good": ("!", "-", "/"), "In play": POSITIVE}  # a serve is as good as the reception is bad
+NO_SERVE = 150  # frames; no rally starts this soon after another serve or reception
+ONE_RALLY = 450  # frames from one serve to the next; a rally may have been missed in between if it is longer
+ON_LINE = 0.4  # metres from a line that are too close to call
 TEAMS = {"near": "Team A", "far": "Team B"}  # by the side they start on
 # Usual height of a set and its spread, in metres
 # ponytail: matched by eye to 5 setters on the far side; finding their feet before the jump would replace the guess
@@ -188,6 +192,63 @@ def per_player(receptions, teams=TEAMS):
                      "positive": share(POSITIVE), "perfect": share("#"), **{mark: marks.count(mark) for mark in "#+!-/="},
                      "unsure": sum(not sure for _, _, sure in seen)})
     return rows
+
+
+def came_down(x, y, side):
+    """Whether a serve from this side that nobody touched and that bounced here, in court metres, is an "Ace" or "Error"; None if too close."""
+    y = y - 9 if side == "near" else 9 - y  # from the net into the court of the opponents
+    inside = min(x, 9 - x, y, 9 - y)
+    return "Ace" if inside > ON_LINE else "Error" if inside < -ON_LINE else None
+
+
+def judge_serves(story, receptions, landed=None, changes=()):
+    """[(frame, side, "Ace", "Good", "In play" or "Error", whether that is sure), ...] of all serves.
+
+    A serve is worth the opposite of its reception, as scouts do it. If nobody touched it, where it landed and who
+    serves next tell whether it was an ace or an error: whoever wins a point serves next.
+
+    story: [(frame, type, side), ...]. receptions: {frame: (side, grade, whether that is sure)}.
+    landed: {frame of a serve: "Ace" or "Error"} by came_down. changes: frames of the first serve after a change of ends.
+    """
+    found, last, other = [], None, {"near": "far", "far": "near"}
+    for frame, kind, side in sorted([touch for touch in story if touch[1] != "reception"]
+                                    + [(frame, "reception", side) for frame, (side, *_) in receptions.items()], key=lambda t: t[0]):
+        if kind == "serve":
+            last = [frame, side, None, False]  # frame, side, frame of the reception, whether they played on
+            found.append(last)
+        elif kind == "reception":
+            if not last or frame - (last[2] or last[0]) > NO_SERVE:  # its serve was not seen
+                last = [frame, other[side], None, False]
+                found.append(last)
+            last[2] = last[2] or frame
+        elif side and last:
+            last[3] = True
+    serves = []
+    for (frame, side, received, played), following in zip(found, [*found[1:], None]):
+        new_set = following and any(frame < change <= following[0] + 1 for change in changes)
+        won = following[1] == side if following and not new_set and following[0] - frame <= ONE_RALLY else None
+        spot = (landed or {}).get(frame)
+        if received:
+            _, mark, sure = receptions[received]
+            if mark == "=" and (played or won is False):  # they won the point, so the ball was not lost
+                mark, sure = "-", False
+            elif mark == "=":
+                sure = won is True
+            kind = next((name for name, marks in SERVES.items() if mark in marks), "In play")
+        elif played:
+            kind, sure = "In play", False
+        elif spot:
+            kind, sure = spot, won is None or won == (spot == "Ace")
+        else:
+            kind, sure = ("In play" if won is None else "Ace" if won else "Error"), won is not None
+        serves.append((frame, side, kind, bool(sure)))
+    return serves
+
+
+def count_serves(serves):
+    """{"Serves": how many, "Ace": ..., "Good": ..., "In play": ..., "Error": ..., "Unsure": ...} from [(type, whether that is sure), ...]."""
+    kinds = [kind for kind, _ in serves]
+    return {"Serves": len(kinds), **{name: kinds.count(name) for name in (*SERVES, "Error")}, "Unsure": sum(not sure for _, sure in serves)}
 
 
 def summary(grades):

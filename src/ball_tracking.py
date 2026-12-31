@@ -19,7 +19,7 @@ from court import GOOD_FIT, find_court
 from models import HELPER_FRAMES, MODEL_SIZE, load_helper, load_model, onnxruntime
 from overlay import Overlay, table_picture
 from rally import SERVE_FLIGHT, SIDES, Rally
-from reception import FPS, SPOT, TEAMS, ZONES, grade, per_player, summary
+from reception import FPS, SPOT, TEAMS, ZONES, came_down, count_serves, grade, judge_serves, per_player, summary
 from shirts import AT_TOUCH, BEFORE_SERVE, CLEAR, MOST, SURE, Follower, NumberReader, clearest, liberos, who_waits
 
 # Possible touches; rally.py decides which are real
@@ -496,7 +496,7 @@ class BallTracker:
         self.marked = []  # [(frame, what the program said, what the viewer said), ...], see mark
         self.receivers = {}  # (frame, team) of a reception: a future of the player's box or None
         self.numbers = {}  # the same: a Follower, whose number is None until it is clear
-        self.waited = {side: deque(maxlen=15) for side in SIDES}  # for each team: (scores, shirt colours) of those who waited in the last rallies
+        self.waited = {side: deque(maxlen=15) for side in SIDES}  # for each team: (scores, shirt colours, side) of those who waited in the last rallies
         self.libero = {}  # (frame, side) of a reception: what was read on the libero of that team
         self.kept = deque(maxlen=KEPT[1])  # (time, copy of the image), as the others are drawn on
         self.names = {}  # {"near": {"9": "Ngapeth", ...}, "far": {...}}, if known; by the side a team starts on
@@ -927,7 +927,8 @@ class BallTracker:
             for a, b, c, d in self.people_in(image[y0:y1, x0:x1], 0.35).xyxy.tolist():
                 found = a + x0, b + y0, c + x0, d + y0
                 u, v = court_position(corners, ((found[0] + found[2]) / 2, found[3]))
-                if not (-1 < u < 10 and 5 < abs(v - 9) < 12 and (v > 9) == far) or d > y1 - y0 - 3:
+                # Not the line judge, who stands just outside the sideline
+                if not (-0.3 < u < 9.3 and 5 < abs(v - 9) < 12 and (v > 9) == far) or d > y1 - y0 - 3:
                     continue
                 if far:  # their legs are often hidden, which would put the number too high up
                     found = *found[:3], max(found[3], found[1] + 1.7 * metre)
@@ -939,9 +940,9 @@ class BallTracker:
         standing = sorted((one for one in standing if len(one) >= 3), key=len, reverse=True)[:3]
         scores = [[score for *_, score, _ in one] for one in standing]
         team = self.team_at(frame, side)
-        self.waited[team].append((scores, [np.median([colour for *_, colour in one], axis=0) for one in standing]))
-        rallies, colours = zip(*self.waited[team])
-        odd = liberos(colours)
+        self.waited[team].append((scores, [np.median([colour for *_, colour in one], axis=0) for one in standing], side))
+        rallies, colours, sides = zip(*self.waited[team])
+        odd = liberos(colours, sides)
         listed = who_waits(rallies, self.known(frame, side), odd)
         if odd[-1] is not None:
             self.libero[frame, side] = scores[odd[-1]]
@@ -1004,11 +1005,13 @@ class BallTracker:
             # The same in all rallies, so a clear reading in one of them, such as after the change of ends, is enough for all
             team = self.team_at(frame, side)
             read = [(at[1], score) for at, scores in list(self.libero.items()) if self.team_at(*at) == team for score in scores]
-            for some in ([score for where, score in read if where == "near"], [score for _, score in read]):  # blurry ones only if needed
-                number, ahead = clearest(some, known) if some else (None, 0)
-                if ahead >= CLEAR["far"]:
-                    break
-            follower.listed = number, ahead - CLEAR["far"] + SURE
+            near = [score for where, score in read if where == "near"]
+            number, ahead = clearest(near, known) if near else (None, 0)
+            ahead -= CLEAR["near"]
+            if ahead < 0:  # the blurry ones from the far side only if needed
+                number, ahead = clearest([score for _, score in read], known)
+                ahead -= CLEAR["far"]
+            follower.listed = number, ahead + SURE
         return follower and follower.best(known)
 
     def last_seen(self, shown):
@@ -1049,16 +1052,37 @@ class BallTracker:
 
     def received(self):
         """[(team, number or None, name, grade, whether that is sure), ...] of all receptions, with the viewer's corrections."""
-        rows, judged = [], {frame: right for frame, said, right in self.marked if said}
+        rows = []
+        for frame, (side, mark, sure) in self.final_grades().items():
+            number, team = self.number_of(frame, side), self.team_at(frame, side)
+            rows.append((team, number, self.names.get(team, {}).get(str(number), ""), mark, sure))
+        return rows
+
+    def final_grades(self):
+        """{frame: (side, grade, whether that is sure)} of all receptions, with the viewer's corrections."""
+        found, judged = {}, {frame: right for frame, said, right in self.marked if said}
         for frame, (side, result) in sorted(self.receptions.items()):
             if judged.get(frame) == "no reception":
                 continue
-            number = self.number_of(frame, side)
             mark, _, _, sure = result.result()
-            mark, sure = judged.get(frame, mark), sure or frame in judged
-            team = self.team_at(frame, side)
-            rows.append((team, number, self.names.get(team, {}).get(str(number), ""), mark, sure))
-        return rows
+            found[frame] = side, judged.get(frame, mark), sure or frame in judged
+        return found
+
+    def served(self):
+        """{team: count_serves of all its serves}; empty without the court corners."""
+        if not self.court_corners:
+            return {}
+        landed = {}
+        for (frame, kind, side), (after, what, _) in zip(self.story, self.story[1:]):
+            if kind == "serve" and what == "floor" and after - frame <= SERVE_FLIGHT:
+                _, x, y, size = min(self.path, key=lambda point: abs(point[0] - after))[:4]
+                landed[frame] = came_down(*court_position(self.court_corners, (x, y + size / 2)), side)
+        serves = judge_serves(self.story, self.final_grades(), landed, self.end_changes())
+        return {team: count_serves([row[2:] for row in serves if self.team_at(*row[:2]) == team]) for team in TEAMS}
+
+    def end_changes(self):
+        """Frames of the first serve or reception after each change of ends."""
+        return [start for (_, before), (start, now) in zip(self.ends, self.ends[1:]) if now != before]
 
     def grade_receptions(self):
         """Grade each reception by where the next touch is; again if the story has changed."""
@@ -1374,7 +1398,7 @@ class BallTracker:
         for number, (kind, _), team in zip(self.touches, self.contacts, self.teams):
             print(f"  frame {self.frame_number(number)}: {kind}" + (f" ({team} team)" if team else ""))
         print(f"Rallies: {len(self.serves)}, starting at frames {[self.frame_number(t) for t in self.serves]}")
-        changes = [start for (_, before), (start, now) in zip(self.ends, self.ends[1:]) if now != before]
+        changes = self.end_changes()
         rallies = Rally.rallies(self.story, self.now)
         for (start, end, how, won), (following, *_) in zip(rallies, [*rallies[1:], (self.now, None)]):
             if any(start - 1 <= change <= following + 1 for change in changes):
@@ -1384,6 +1408,9 @@ class BallTracker:
         received = self.received()
         for team, name in self.team_names.items():
             print(f"{name}, on the {team} side at the start: {summary([row[3:] for row in received if row[0] == team])}")
+        served = self.served()
+        for team, counts in served.items():
+            print(f"{self.team_names[team]} serving: " + ", ".join(f"{name.lower()} {count}" for name, count in counts.items()))
         for change in changes:
             print(f"Teams changed ends before frame {self.frame_number(change)}")
         if players := per_player(received, self.team_names):
@@ -1406,7 +1433,7 @@ class BallTracker:
             print(f"\nOutput saved to: {output_path}")
         if show:
             if players:
-                cv2.imshow(WINDOW, table_picture(received, self.team_names))
+                cv2.imshow(WINDOW, table_picture(received, self.team_names, served))
                 while cv2.waitKey(100) == -1 and cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE) >= 1:
                     pass  # until a key is pressed or the window is closed
             cv2.destroyAllWindows()

@@ -14,7 +14,7 @@ WIDE, CLOSE = (0.38, 0.31, 0), (0.27, 0.28, 0)
 AT_TOUCH = {"near": (WIDE, CLOSE), "far": (WIDE,)}
 BEFORE_SERVE = {"near": ((0.27, 0.24, -0.07), (0.27, 0.24, 0.07)), "far": (WIDE,)}
 HALF = 3  # rallies after which an old one counts half as much for who receives
-ODD = 8  # how far a libero's shirt is from the usual colour of the team at least
+ODD = {"near": 14, "far": 8}  # how far a libero's shirt is from the usual colour of the team at least; far ones look paler
 SURE = 1.5  # how much worse any other of the three must fit
 ENOUGH = 4, 2  # pictures, and how far above CLEAR, to stop reading
 MOST = 3  # pictures to read before the touch and after it; later ones are more often of somebody else
@@ -57,16 +57,19 @@ def clearest(scores, known=()):
     return best, score[best - 1] - max(score[n - 1] for n in range(1, 100) if n != best and str(n) not in str(best))
 
 
-def liberos(rallies):
-    """Who is the libero in each of these rallies, None if unclear; each is a list of the shirt colours (LAB) of up to 3 players."""
+def liberos(rallies, sides):
+    """Who is the libero in each of these rallies, None if unclear; each is a list of the shirt colours (LAB) of up to 3 players.
+
+    sides: the side of the net the team was on in each.
+    """
     everyone = [colour for colours in rallies for colour in colours]
     if not everyone:
         return [None] * len(rallies)
     usual, found = np.median(everyone, axis=0), []  # at most one in three is a libero
-    for colours in rallies:
+    for colours, side in zip(rallies, sides):
         away = [np.hypot(*(colour - usual)[1:]) + abs(colour[0] - usual[0]) / 5 for colour in colours]  # how light it is depends on the place
         *_, second, first = sorted([0, 0, *away])
-        found.append(away.index(first) if first > max(ODD, 1.5 * second) else None)
+        found.append(away.index(first) if first > max(ODD[side], 1.5 * second) else None)
     return found
 
 
