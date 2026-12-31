@@ -81,7 +81,11 @@ def light(rgb):
 def made_up(r, back):
     number, C = 0 if r.random() < 0.12 else int(r.integers(1, 26) if r.random() < 0.5 else r.integers(1, 100)), 192
     cloth, ink = colour(r), colour(r)
-    while abs(light(cloth) - light(ink)) <= 60:
+    apart = 60
+    if r.random() < 0.35:  # pale digits, such as grey on white
+        apart, tone = 20, r.choice([-1, 1]) * r.uniform(25, 60)
+        ink = tuple(int(v) for v in np.clip(np.array(cloth) + tone, 0, 255))
+    while abs(light(cloth) - light(ink)) <= apart:
         ink = colour(r)
     image = Image.new("RGB", (C, C), cloth)
     draw = ImageDraw.Draw(image)
@@ -90,7 +94,7 @@ def made_up(r, back):
         cut = int(r.integers(0, C))
         draw.rectangle((0, cut, C, C) if r.random() < 0.5 else (cut, 0, C, C), fill=colour(r))
     under = light(np.array(image)[int(y), int(x)])
-    if abs(under - light(ink)) <= 60:
+    if abs(under - light(ink)) <= apart:
         ink = (255,) * 3 if under < 128 else (0,) * 3
     if r.random() < 0.7:
         draw.ellipse((C / 2 - 24, -26, C / 2 + 24, 20), fill=(190, 140, 115))
