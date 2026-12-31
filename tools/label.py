@@ -5,6 +5,7 @@ python tools/label.py touches clip.mp4  touches, their types and sides, saved to
 python tools/label.py court clip.mp4    the 4 court corners, saved to clip.court.json
 python tools/label.py receptions        grades for the receptions in all marked clips, saved to clip.receptions.json
 python tools/label.py receptions a.mp4 b.mp4    the same for new clips: accept or correct the program's own grades
+python tools/label.py numbers           shirt numbers of the players in data/far (clips, cleaned pictures and guesses.json), saved there
 """
 import argparse
 import json
@@ -294,14 +295,58 @@ def label_receptions(clips):
     print("All receptions graded")
 
 
+def label_numbers(folder=DATA.parent / "far"):
+    """Accept or correct the number of each player in guesses.json, seen in a looping video and cleaned pictures."""
+    saved = folder / "numbers.json"  # {player: number, or 0 if it can't be read}
+    numbers = json.loads(saved.read_text()) if saved.exists() else {}
+    guesses = json.loads((folder / "guesses.json").read_text())  # the same, with 0 for no guess
+    players = list(guesses)
+    index, typed = next((i for i, player in enumerate(players) if player not in numbers), len(players)), ""
+    key = None
+    while index < len(players) and key != 27:
+        player, video, turn = players[index], [], 0
+        cap = cv2.VideoCapture(str(folder / f"{player}.avi"))
+        while (read := cap.read())[0]:
+            n = len(read[1])
+            video.append(read[1][int(0.08 * n):int(0.7 * n), int(0.19 * n):int(0.81 * n)])  # as in the cleaned pictures
+        pictures = [cv2.imread(str(folder / f"{player}_{kind}.png")) for kind in ("clean", "sharp")]
+        pictures = [cv2.resize(picture, (470, 470), interpolation=cv2.INTER_CUBIC) for picture in pictures]
+        key = None
+        while key not in (27, ord(" "), ord("a"), ord("d"), 13):
+            moving = cv2.resize(video[turn % len(video)], (470, 470), interpolation=cv2.INTER_CUBIC)
+            view = np.vstack([np.hstack([moving, *pictures]), np.zeros((90, 1410, 3), np.uint8)])
+            guess = guesses[player]
+            state = (typed or (numbers[player] or "can't read") if typed or player in numbers
+                     else f"{guess}?  (Enter = yes)" if guess else "-")
+            cv2.putText(view, f"{index + 1} of {len(players)}  {player.split('_')[0]}   number: {state}", (10, 507),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.95, (0, 255, 255), 2)
+            cv2.putText(view, "type it + Enter   SPACE can't read / no player   Backspace delete   A back   D next   Esc stop",
+                        (10, 545), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 1, cv2.LINE_AA)
+            cv2.imshow(WINDOW, view)
+            key, turn = cv2.waitKey(33) & 0xFF, turn + 1
+            if chr(key).isdigit() and len(typed) < 2:
+                typed += chr(key)
+            elif key == 8:
+                typed = typed[:-1]
+            elif key == 13 and not (int(typed or 0) or numbers.get(player) or guess):
+                key = None  # nothing to accept
+        if key in (ord(" "), 13):
+            numbers[player] = 0 if key == ord(" ") else int(typed or 0) or numbers.get(player) or guess
+            saved.write_text(json.dumps(numbers))
+        index, typed = max(index + (-1 if key == ord("a") else 1), 0), ""
+    print(f"{len(numbers)} of {len(players)} players marked, {sum(map(bool, numbers.values()))} with a number")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("mode", choices=["frames", "touches", "court", "receptions"])
+    parser.add_argument("mode", choices=["frames", "touches", "court", "receptions", "numbers"])
     parser.add_argument("videos", nargs="*", type=Path)
     args = parser.parse_args()
     args.video = args.videos[0] if args.videos else None
     if args.mode == "frames":
         label_frames()
+    elif args.mode == "numbers":
+        label_numbers()
     elif args.mode == "receptions":
         label_receptions(args.videos)
     elif not args.video:

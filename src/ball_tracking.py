@@ -20,7 +20,7 @@ from models import HELPER_FRAMES, MODEL_SIZE, load_helper, load_model, onnxrunti
 from overlay import Overlay, table_picture
 from rally import SERVE_FLIGHT, SIDES, Rally
 from reception import FPS, SPOT, TEAMS, ZONES, grade, per_player, summary
-from shirts import UPPER, Follower, NumberReader
+from shirts import CLEAR, Follower, NumberReader
 
 # Possible touches; rally.py decides which are real
 # "Frames" here are 1/30 s, whatever the frame rate of the video: see BallTracker.set_fps.
@@ -39,6 +39,8 @@ DELAY = 32  # frames between reading a picture and showing it; enough to find wh
 FOLLOW = 90  # frames after a reception in which its player is followed, to read the number
 KEPT = 4, 20  # every 4th picture is kept, 20 of them: from 2 s before a touch, which is judged 19 frames late or later
 SPREAD_OUT = 70  # frames after a near serve until that team has left the net and can be told by its shirts
+WAITING = -65, -15  # frames from a reception in which its player still waits for the serve
+WAITED = 2.2, 0.7  # metres; the furthest they go from there, and how much closer than the next one they must be
 LOOKS = range(-8, 9, 2)  # frames from a reception to look for its player
 WINDOW = "CVolleyball"
 LOGO = Path(__file__).parents[1] / "CVolleyball.jpeg"
@@ -874,8 +876,11 @@ class BallTracker:
                     crops.append((time - frame, crop.copy(), corner))  # the picture itself will be drawn on
             track = {}
             self.receivers[frame, team] = receiver = self.looking.submit(self.look_again, crops, x, y, team, track)
-            if team == "near" and self.number_reader:  # on the far side the net and blockers are in front of it
-                self.numbers[frame, team] = Follower(self.number_reader, receiver, track)
+            if self.number_reader:
+                if team == "far":  # hidden at the touch more often than not, but not before the serve
+                    waiting = [(time - frame, image) for time, image in kept.items() if WAITING[0] <= time - frame <= WAITING[1]]
+                    receiver = self.looking.submit(self.look_at_waiting, waiting, receiver, x, track)
+                self.numbers[frame, team] = Follower(self.number_reader, receiver, track, CLEAR[team])
                 self.names_at[frame, team] = self.names.get(self.team_at(frame, team), {})
 
     def look_at_near_team(self, frame, image, y0):
@@ -902,6 +907,34 @@ class BallTracker:
             sightings.append((away, [((a + x0, b + y0, c + x0, d + y0), float(confidence), d > crop.shape[0] - 4)
                                      for (a, b, c, d), confidence in zip(found.xyxy.tolist(), found.conf)]))
         return find_receiver(self.court_corners, sightings, x, y, team, track)
+
+    def look_at_waiting(self, pictures, receiver, x, track):
+        """Add to track where the receiver on the far side stood before the serve. Returns a box of them, or None.
+
+        That is whoever waited closest to where the ball came down, or to where they were found then.
+        """
+        box, corners, standing = receiver.result(), self.court_corners, []
+        metre = (corners[2][0] - corners[3][0]) / 9
+        x0, y0 = int(max(corners[3][0] - metre, 0)), int(max(min(corners[2][1], corners[3][1]) - 3 * metre, 0))
+        x1, y1 = int(corners[2][0] + metre), int(0.45 * corners[0][1] + 0.55 * corners[3][1])
+        for away, image in pictures:
+            for a, b, c, d in self.people_in(image[y0:y1, x0:x1], 0.35).xyxy.tolist():
+                place = (a + c) / 2 + x0, d + y0
+                u, v = court_position(corners, place)
+                if not (-1 < u < 10 and 11 < v < 20) or d > y1 - y0 - 3:
+                    continue
+                found = a + x0, b + y0, c + x0, d + y0
+                same = next((one for one in standing if dist(found[:2], one[-1][1][:2]) < 0.6 * metre and one[-1][0] != away), None)
+                if same is None:
+                    standing.append(same := [])
+                same.append((away, found))
+        middle = (box[0] + box[2]) / 2 if box else x
+        near = sorted((abs((one[-1][1][0] + one[-1][1][2]) / 2 - middle) / metre, one) for one in standing if len(one) >= 3)
+        if not near or near[0][0] > WAITED[0] or len(near) > 1 and near[1][0] - near[0][0] < WAITED[1]:
+            return box
+        for away, found in near[0][1]:
+            track.setdefault(away, found)
+        return box or near[0][1][-1][1]
 
     def follow_receivers(self):
         """Read the shirts of the last receivers in each new picture, until it is clear enough or they are lost."""
@@ -936,8 +969,7 @@ class BallTracker:
         around, (x0, y0) = self.crop_around(image, int((left + right) / 2), int(top + 60), 640, 480)
         people = [(a + x0, b + y0, c + x0, d + y0) for a, b, c, d in self.people_in(around, 0.3).xyxy.tolist()]
         if box := follower.move(later, people):
-            left, top, right, bottom = map(int, box)
-            shirt = around[max(top - y0, 0):int(top - y0 + UPPER * (bottom - top)), max(left - x0, 0):right - x0]
+            shirt = follower.reader.cut(around, (box[0] - x0, box[1] - y0, box[2] - x0, box[3] - y0))
             if min(shirt.shape[:2]) > 20:
                 follower.read(later, shirt)
 
@@ -947,10 +979,9 @@ class BallTracker:
         return {"near": "far", "far": "near"}[side] if swapped else side
 
     def number_of(self, frame, side):
-        """The number of who received then, helped by the others read on that team; None if it is not clear."""
-        follower, team = self.numbers.get((frame, side)), self.team_at(frame, side)
-        return follower and follower.guess([other.number for at, other in list(self.numbers.items())
-                                            if other.number and other is not follower and self.team_at(*at) == team])
+        """The number of who received then; None if it is not clear."""
+        follower = self.numbers.get((frame, side))
+        return follower and follower.number
 
     def last_seen(self, shown):
         """(frame, whether the viewer added it) of the last reception by this time, or None."""
