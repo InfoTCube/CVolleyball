@@ -11,13 +11,14 @@ nearer the middle, and the perfect zone is 1.25 m, to fit the passes graded perf
 import cv2
 import numpy as np
 
+from rally import one_rally
+
 COURT = np.array([[0, 0], [9, 0], [9, 18], [0, 18]], dtype=np.float32)  # near-left, near-right, far-right, far-left
 SPOT = 3.25  # metres from the right sideline to the setter's spot
 ZONES = (1.25, 2.75, 4.5)  # metres from there that are still perfect, positive and neutral; the rest is poor
 POSITIVE = ("#", "+")
 SERVES = {"Ace": ("=",), "Good": ("!", "-", "/"), "In play": POSITIVE}  # a serve is as good as the reception is bad
 NO_SERVE = 150  # frames; no rally starts this soon after another serve or reception
-ONE_RALLY = 450  # frames from one serve to the next; a rally may have been missed in between if it is longer
 ON_LINE = 0.4  # metres from a line that are too close to call
 TEAMS = {"near": "Team A", "far": "Team B"}  # by the side they start on
 # Usual height of a set and its spread, in metres
@@ -223,26 +224,57 @@ def judge_serves(story, receptions, landed=None, changes=()):
             last[2] = last[2] or frame
         elif side and last:
             last[3] = True
-    serves = []
+    serves, limit = [], one_rally([frame for frame, *_ in found])
     for (frame, side, received, played), following in zip(found, [*found[1:], None]):
         new_set = following and any(frame < change <= following[0] + 1 for change in changes)
-        won = following[1] == side if following and not new_set and following[0] - frame <= ONE_RALLY else None
+        won = following[1] == side if following and not new_set else None
+        close = won is not None and following[0] - frame <= limit  # otherwise a rally may have been missed in between
         spot = (landed or {}).get(frame)
         if received:
             _, mark, sure = receptions[received]
             if mark == "=" and (played or won is False):  # they won the point, so the ball was not lost
                 mark, sure = "-", False
             elif mark == "=":
-                sure = won is True
+                sure = won is True and close
             kind = next((name for name, marks in SERVES.items() if mark in marks), "In play")
         elif played:
             kind, sure = "In play", False
         elif spot:
-            kind, sure = spot, won is None or won == (spot == "Ace")
+            kind, sure = spot, not close or won == (spot == "Ace")
         else:
-            kind, sure = ("In play" if won is None else "Ace" if won else "Error"), won is not None
+            kind, sure = ("In play" if won is None else "Ace" if won else "Error"), close
         serves.append((frame, side, kind, bool(sure)))
     return serves
+
+
+def fill_servers(serves):
+    """The number of who hit each serve, with unread ones worked out from the serving order where it is clear.
+
+    One player serves until the other team wins a point, and the six of a team always serve in the same order. As
+    serves in between may have been missed, those before and after an unread one both have to fit.
+    serves: [(team, set, number or None), ...] of the whole match, in order.
+    """
+    numbers, runs, between = [number for _, _, number in serves], [], {}  # runs: [(team, set), places in serves]
+    for i, serve in enumerate(serves):
+        if not runs or runs[-1][0] != serve[:2]:
+            runs.append((serve[:2], []))
+        runs[-1][1].append(i)
+    for _, run in runs:
+        read = [i for i in run if numbers[i]]
+        for a, b in zip(read, read[1:]):
+            if numbers[a] == numbers[b]:
+                numbers[a:b] = [numbers[a]] * (b - a)
+    threes = [three for key in {key for key, _ in runs} for own in [[run for other, run in runs if other == key]]
+              for three in zip([key[0]] * len(own), own, own[1:], own[2:])]
+    for team, a, b, c in threes:
+        if numbers[b[0]] == numbers[b[-1]]:
+            between.setdefault((team, numbers[a[-1]], numbers[c[0]]), set()).add(numbers[b[0]])
+    for team, a, b, c in threes:
+        found = between.get((team, numbers[a[-1]], numbers[c[0]]), set()) - {None}
+        if numbers[a[-1]] and numbers[c[0]] and len(found) == 1 and not any(numbers[i] for i in b):
+            for i in b:
+                numbers[i] = min(found)
+    return numbers
 
 
 def count_serves(serves):

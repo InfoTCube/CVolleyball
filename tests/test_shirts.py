@@ -6,7 +6,7 @@ import cv2
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "src"))
-from shirts import CLEAR, WIDE, Follower, NumberReader, clearest, liberos, who_waits
+from shirts import CLEAR, WIDE, Follower, NumberReader, clear_ones, clearest, liberos, maybe_half, who_waits
 
 
 def test_read():
@@ -18,6 +18,17 @@ def test_read():
     assert number == 17 and ahead >= CLEAR["far"]
     assert reader.cut(image, (-60, 40, 60, 400), *WIDE).shape == (137, 68, 3)  # partly outside the picture
     assert reader.read(image, (0, 0, 10, 20), [WIDE]) is None  # too small
+
+
+def test_clear_ones():
+    seven, both, none = scores_of(7), scores_of(77), np.full(99, -4.6)
+    assert clearest(clear_ones([seven, seven, both, both, none]))[0] == 77  # half of it was hidden in two pictures
+    assert clearest(clear_ones([seven, seven, both]))[0] == 7
+    assert not maybe_half([seven], 7) and maybe_half([seven + both / 1.5], 7) and not maybe_half([both], 77)
+
+
+def scores_of(number):
+    return np.where(np.arange(1, 100) == number, 0, -4.6)
 
 
 def test_follower():
@@ -71,6 +82,7 @@ def test_who_waits():
 
 if __name__ == "__main__":
     test_read()
+    test_clear_ones()
     test_follower()
     test_who_waits()
     print("ok")

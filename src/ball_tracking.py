@@ -19,8 +19,8 @@ from court import GOOD_FIT, find_court
 from models import HELPER_FRAMES, MODEL_SIZE, load_helper, load_model, onnxruntime
 from overlay import Overlay, table_picture
 from rally import SERVE_FLIGHT, SIDES, Rally
-from reception import FPS, SPOT, TEAMS, ZONES, came_down, count_serves, grade, judge_serves, per_player, summary
-from shirts import AT_TOUCH, BEFORE_SERVE, CLEAR, MOST, SURE, Follower, NumberReader, clearest, liberos, who_waits
+from reception import FPS, SPOT, TEAMS, ZONES, came_down, count_serves, fill_servers, grade, judge_serves, per_player, summary
+from shirts import AT_TOUCH, BEFORE_SERVE, CLEAR, MOST, SURE, Follower, NumberReader, clear_ones, clearest, liberos, maybe_half, who_waits
 
 # Possible touches; rally.py decides which are real
 # "Frames" here are 1/30 s, whatever the frame rate of the video: see BallTracker.set_fps.
@@ -39,6 +39,11 @@ DELAY = 32  # frames between reading a picture and showing it; enough to find wh
 FOLLOW = 90  # frames after a reception in which its player is followed, to read the number
 KEPT = 4, 20  # every 4th picture is kept, 20 of them: from 2 s before a touch, which is judged 19 frames late or later
 SPREAD_OUT = 70  # frames after a near serve until that team has left the net and can be told by its shirts
+PLAYER = 1.9  # metres
+SERVING = {"near": (-36, 4), "far": (-72, 4)}  # frames from a serve in which the server is looked at; far ones face us with the ball before they start
+SAME_SERVE = 10  # frames
+CLEAR_SERVER = {"near": 2, "far": 3}  # as shirts.CLEAR; the far server is alone there, so less is enough than for a receiver
+LATE = 240  # frames after a serve in which it can still be recognised; then the pictures of the server are gone
 WAITING = -65, -20  # frames from a reception in which its player still waits for the serve
 READ = {"near": 3, "far": 4}  # pictures of each of them to read
 WAITED = 2, 0.45  # metres; the furthest they go from there, and how much closer than the next one they must be
@@ -57,6 +62,7 @@ STILL_FRAMES = 3  # something seen this often in one spot is not a ball in fligh
 MEMORY = 300  # frames; a yellow shirt in the crowd is forgotten too soon with less
 HELD_FRAMES = 20  # a ball seen this often in one spot is being held, not played
 NEAR_BALL = 32  # px; ball size when the server is on the camera's side
+TOSS, TOSS_RISE = (18, 60), 6  # 1/30 s from the start of the toss of a jump serve to the hit, and how many ball sizes it goes up at least
 SERVE_Y = 450  # px from the top; serves are hit above this, floor bounces are below
 
 # Who touched it
@@ -306,6 +312,30 @@ def travel(path, frame, ahead):
     return float(furthest), float(np.median([p[2] for p in there[::ahead][-3:]]) / size)
 
 
+def tossed_high(path, frame):
+    """Whether the ball was held, then went up and down over the same spot, as in the toss of a jump serve.
+
+    In a rally the ball looks the same before some attacks, but flies in from elsewhere first.
+    """
+    here = [p[1:4] for p in path if abs(p[0] - frame) <= 2]
+    if not here:
+        return False
+    x, _, size = np.median(here, axis=0)
+    column = []  # back in time, while the ball is over this spot
+    for point in sorted((p for p in path if 0 <= frame - p[0] <= TOSS[1]), reverse=True):
+        if abs(point[1] - x) > 2.5 * size:
+            break
+        column.append(point)
+    if len(column) < 8:
+        return False
+    top = min(range(len(column)), key=lambda i: column[i][2])
+    start = max(column[top:], key=lambda p: p[2])
+    if start[2] - column[top][2] < TOSS_RISE * size or frame - start[0] < TOSS[0]:
+        return False
+    before = [dist(p[1:3], start[1:3]) for p in path if 4 <= start[0] - p[0] <= 30]
+    return len(before) >= 3 and bool(np.median(before) < 4 * size)
+
+
 def is_serve(before, after, size, y):
     """The toss falls almost straight down, then the hit sends the ball away.
 
@@ -478,6 +508,7 @@ class BallTracker:
         self.frames_seen = 0
         self.recent = deque(maxlen=MEMORY)  # ball positions seen in each of the last frames
         self.path = deque()  # (time, x, y, size) in the last 10 s of real detections, for finding touches and grading passes
+        self.spots = {}  # for each possible touch: where on the court it was if that was on the floor
         self.ended = False
         self.judged = -TOUCH_WINDOW - 1  # the last moment looked at for a touch
         self.kinks = deque(maxlen=2 * TOUCH_CONTEXT + 1)  # (frame, kink, (velocity before, after))
@@ -496,9 +527,11 @@ class BallTracker:
         self.marked = []  # [(frame, what the program said, what the viewer said), ...], see mark
         self.receivers = {}  # (frame, team) of a reception: a future of the player's box or None
         self.numbers = {}  # the same: a Follower, whose number is None until it is clear
+        self.servers = {}  # (frame, side) of a serve: (number, how far ahead it is) of the server
         self.waited = {side: deque(maxlen=15) for side in SIDES}  # for each team: (scores, shirt colours, side) of those who waited in the last rallies
         self.libero = {}  # (frame, side) of a reception: what was read on the libero of that team
         self.kept = deque(maxlen=KEPT[1])  # (time, copy of the image), as the others are drawn on
+        self.end_lines = deque(maxlen=LATE // KEPT[0])  # the same, but only around both end lines ({side: image}) and for longer
         self.names = {}  # {"near": {"9": "Ngapeth", ...}, "far": {...}}, if known; by the side a team starts on
         self.team_names = TEAMS
         self.names_at = {}  # (frame, side) of a reception: the names of the team there
@@ -885,6 +918,60 @@ class BallTracker:
                 waiting = [(time - frame, image) for time, image in kept.items() if WAITING[0] <= time - frame <= WAITING[1]]
                 self.looking.submit(self.look_at_waiting, waiting[::2], x, frame, team)
 
+    def find_servers(self):
+        """Read the numbers of the servers: near ones have their back to the camera, far ones stand clear of the net's middle."""
+        for frame, kind, side in self.story:
+            # At once, as its pictures are soon gone, even if the serve still moves a little or is dropped for a while
+            if (kind == "serve" and side and SERVING[side][1] < self.now - frame <= LATE + SERVING[side][0]
+                    and all(abs(frame - other) > SAME_SERVE or side != there for other, there in self.servers)):
+                self.servers[frame, side] = None, 0
+                x = min(self.path, key=lambda point: abs(point[0] - frame))[1]
+                pictures = [(time - frame, strips[side]) for time, strips in self.end_lines if SERVING[side][0] <= time - frame <= SERVING[side][1]]
+                self.looking.submit(self.look_at_server, pictures, x, frame, side)
+
+    def end_line(self, side):
+        """Of the picture around the end line there: (left, top, right, bottom) with all of a server in it, and how long a metre is."""
+        (x1, y1), (x2, y2) = sorted(map(tuple, self.court_corners[:2] if side == "near" else self.court_corners[2:]))
+        metre = (x2 - x1) / 9
+        top = max(int(min(y1, y2) - (2.5 if side == "near" else 3.5) * metre), 0)
+        if side == "near":  # to the edges of the picture
+            return (0, top, None, None), metre
+        return (max(int(x1 - 2 * metre), 0), top, int(x2 + 2 * metre), int(max(y1, y2) + metre)), metre
+
+    def look_at_server(self, pictures, x, frame, side):
+        """Read whoever is behind the end line, nearest to where the ball is hit: no teammate may be there."""
+        seen = []  # for everyone there: [(time, box, image), ...]
+        (left, top, _, _), metre = self.end_line(side)
+        x -= left
+        for away, image in pictures:
+            bottom, x0 = image.shape[0], 0
+            if side == "far":  # small, so nothing else in the picture
+                x0 = max(int(x - 3 * metre), 0)
+                image = image[:, x0:int(max(x + 3 * metre, 1))]
+                if not image.size:
+                    continue
+            for a, b, c, d in self.people_in(image, 0.35).xyxy.tolist():
+                u, v = court_position(self.court_corners, ((a + c) / 2 + x0 + left, d + top))
+                cut = side == "near" and d > bottom - 6  # their legs are below the picture, but they are as tall as anyone there
+                if not (-0.5 < u < 9.5 and (cut or (v < 1 if side == "near" else v > 17.5))):
+                    continue
+                box = a, b, c, max(d, b + PLAYER * metre) if cut else d
+                if box[3] - b < 0.75 * PLAYER * metre:  # only legs or a head
+                    continue
+                step, same = min(((abs(one[-1][1][0] + one[-1][1][2] - a - c) / 2, one) for one in seen if one[-1][0] != away),
+                                 key=lambda one: one[0], default=(np.inf, None))
+                if step > 0.8 * metre:
+                    seen.append(same := [])
+                same.append((away, box, image))
+            x_here = x - x0
+        off, server = min(((abs(sum(one[-1][1][::2]) / 2 - x_here), one) for one in seen), key=lambda one: one[0], default=(np.inf, None))
+        if off > 2 * metre:
+            return
+        scores = [score for _, box, image in server if (score := self.number_reader.read(image, box, AT_TOUCH[side])) is not None]
+        if scores:
+            number, ahead = clearest(scores := clear_ones(scores))
+            self.servers[frame, side] = number, 0 if maybe_half(scores, number) else ahead
+
     def look_at_near_team(self, frame, image, y0):
         """Everyone in the near half but at the net, where the other team is close."""
         found = []
@@ -1068,17 +1155,29 @@ class BallTracker:
             found[frame] = side, judged.get(frame, mark), sure or frame in judged
         return found
 
+    def server_of(self, frame, side):
+        """The number of who served then; None if it is not clear."""
+        near = [at for at in self.servers if at[1] == side and -SERVE_FLIGHT <= at[0] - frame <= SAME_SERVE]  # the serve itself may only be known by its reception
+        number, ahead = self.servers[max(near)] if near else (None, 0)
+        return number if ahead >= CLEAR_SERVER[side] else None
+
     def served(self):
-        """{team: count_serves of all its serves}; empty without the court corners."""
+        """{team: {number: count_serves of that player, None: of unknown ones, "All": of the team}}; empty without the court corners."""
         if not self.court_corners:
             return {}
         landed = {}
         for (frame, kind, side), (after, what, _) in zip(self.story, self.story[1:]):
             if kind == "serve" and what == "floor" and after - frame <= SERVE_FLIGHT:
-                _, x, y, size = min(self.path, key=lambda point: abs(point[0] - after))[:4]
-                landed[frame] = came_down(*court_position(self.court_corners, (x, y + size / 2)), side)
+                landed[frame] = came_down(*self.spots[after], side)
         serves = judge_serves(self.story, self.final_grades(), landed, self.end_changes())
-        return {team: count_serves([row[2:] for row in serves if self.team_at(*row[:2]) == team]) for team in TEAMS}
+        changes, counts = self.end_changes(), {}
+        numbers = fill_servers([(self.team_at(*row[:2]), sum(change <= row[0] + 1 for change in changes), self.server_of(*row[:2])) for row in serves])
+        for team in TEAMS:
+            rows = [(number, row[2:]) for number, row in zip(numbers, serves) if self.team_at(*row[:2]) == team]
+            players = sorted({number for number, _ in rows}, key=lambda n: (n is None, -sum(number == n for number, _ in rows), n))
+            counts[team] = {"All": count_serves([row for _, row in rows]),
+                            **{n: count_serves([row for number, row in rows if number == n]) for n in players}}
+        return counts
 
     def end_changes(self):
         """Frames of the first serve or reception after each change of ends."""
@@ -1126,6 +1225,8 @@ class BallTracker:
         self.ended = True
         self.grade_receptions()
         self.follow_receivers()
+        if self.number_reader and self.court_corners:
+            self.find_servers()
         self.looking.shutdown()  # waits until the last numbers are read
 
     def measure_touch(self, frame, before, after):
@@ -1138,11 +1239,13 @@ class BallTracker:
         if self.court_corners:
             height_signs = [ball_height(self.court_corners, x, y, size)]
             floor_x, floor_y = court_position(self.court_corners, (x, y))
+            self.spots[frame] = court_position(self.court_corners, (x, y + size / 2))
             inside = -3 < floor_x < 12 and -4 < floor_y < 22
         player = (nearest[0], (y - nearest[2][1]) / max(nearest[2][3] - nearest[2][1], 1)) if nearest else None
         reach = [person for person in people if person[0] < REACH]
         touch = {"frame": frame, "size": size, "features": touch_features(before, after, y, size, player, inside, *height_signs),
-                "reach": reach, "leaves": travel(self.path, frame, 1), "arrives": travel(self.path, frame, -1)}
+                "reach": reach, "leaves": travel(self.path, frame, 1), "arrives": travel(self.path, frame, -1),
+                "tossed": tossed_high(self.path, frame)}
         touch["stopped"], touch["bounced"] = stopped_or_bounced(before, after, size)
         touch["bounced"] |= bounced_straight(self.path, frame, before, after, size)
         if self.court_corners and reach:  # a near server jumps too close to the camera to tell
@@ -1195,8 +1298,13 @@ class BallTracker:
         self.frames.append((self.now, frame))
         if self.number_reader and self.frame_count % round(KEPT[0] / self.tick) == 0:
             self.kept.append((self.now, frame.copy()))
+            if self.court_corners:
+                strips = {side: self.end_line(side)[0] for side in SIDES}
+                self.end_lines.append((self.now, {side: frame[top:bottom, left:right].copy() for side, (left, top, right, bottom) in strips.items()}))
         self.count_touches(detection_result)
         self.follow_receivers()
+        if self.number_reader and self.court_corners:
+            self.find_servers()
         last, kind, _ = self.story[-1] if self.story else (0, None, None)
         if kind == "reception" and self.now - last >= LOST and last not in self.receptions:
             self.grade_receptions()
@@ -1409,8 +1517,9 @@ class BallTracker:
         for team, name in self.team_names.items():
             print(f"{name}, on the {team} side at the start: {summary([row[3:] for row in received if row[0] == team])}")
         served = self.served()
-        for team, counts in served.items():
-            print(f"{self.team_names[team]} serving: " + ", ".join(f"{name.lower()} {count}" for name, count in counts.items()))
+        for team, players in served.items():
+            for number, counts in players.items():
+                print(f"{self.team_names[team]} serving, {number or 'unknown'}: " + ", ".join(f"{name.lower()} {count}" for name, count in counts.items()))
         for change in changes:
             print(f"Teams changed ends before frame {self.frame_number(change)}")
         if players := per_player(received, self.team_names):
@@ -1433,7 +1542,7 @@ class BallTracker:
             print(f"\nOutput saved to: {output_path}")
         if show:
             if players:
-                cv2.imshow(WINDOW, table_picture(received, self.team_names, served))
+                cv2.imshow(WINDOW, table_picture(received, self.team_names, served, self.names))
                 while cv2.waitKey(100) == -1 and cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE) >= 1:
                     pass  # until a key is pressed or the window is closed
             cv2.destroyAllWindows()

@@ -13,6 +13,7 @@ CLEAR = {"near": 2, "far": 5}  # how far ahead of the next best a number must be
 WIDE, CLOSE = (0.38, 0.31, 0), (0.27, 0.28, 0)
 AT_TOUCH = {"near": (WIDE, CLOSE), "far": (WIDE,)}
 BEFORE_SERVE = {"near": ((0.27, 0.24, -0.07), (0.27, 0.24, 0.07)), "far": (WIDE,)}
+DOUBT = 2  # a 7 that is not this far ahead of 77 may be half of it
 HALF = 3  # rallies after which an old one counts half as much for who receives
 ODD = {"near": 14, "far": 8}  # how far a libero's shirt is from the usual colour of the team at least; far ones look paler
 SURE = 1.5  # how much worse any other of the three must fit
@@ -55,6 +56,20 @@ def clearest(scores, known=()):
     best = int(np.argmax(score)) + 1
     # A picture that cuts off half of 17 shows a 7, which is no reason to doubt the 17
     return best, score[best - 1] - max(score[n - 1] for n in range(1, 100) if n != best and str(n) not in str(best))
+
+
+def clear_ones(scores, most=4):
+    """The clearest of these pictures of one player, as others only show an arm or half of the number."""
+    read = sorted(((*clearest([score]), score) for score in scores), key=lambda one: -one[1])
+    whole = [str(number) for number, ahead, _ in read if number > 9 and ahead >= CLEAR["near"]]
+    # Half of 77 is a very clear 7
+    return [score for number, _, score in read if not any(str(number) != one and str(number) in one and whole.count(one) > 1 for one in whole)][:most]
+
+
+def maybe_half(scores, number):
+    """Whether this may be half of a longer number, as the reader sees some 77s as a 7."""
+    score = np.mean(scores, axis=0)
+    return any(str(number) in str(n) and score[number - 1] - score[n - 1] < DOUBT for n in range(10, 100) if number < 10)
 
 
 def liberos(rallies, sides):

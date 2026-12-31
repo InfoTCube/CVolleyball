@@ -12,6 +12,7 @@ import numpy as np
 KINDS = ["none", "serve", "reception", "bump", "set", "attack", "block", "floor", "other"]
 SERVE, RECEPTION, BLOCK = (KINDS.index(kind) for kind in ("serve", "reception", "block"))
 FALLING = 5  # in the features: how fast the ball moves down after the touch, in 20 px/frame
+HIGH_TOSS = 4  # added to the score of a far serve after a high toss; 3 to 6 find about the same serves
 TOSSED = 11  # and whether it looks like a toss and a serve
 SIDES = ["near", "far"]
 NO_TEAM = ("floor", "other")
@@ -21,6 +22,7 @@ SAME_TEAM = {"serve": 0.03, "reception": 0.96, "set": 0.96, "attack": 0.04, "bum
 # Ball sizes in px halfway between the near and the far side
 # ponytail: fits 1080p from behind the court; scale by the court corners for other set-ups
 NEAR_SERVER = 36  # 40 to 57 for a near server, 15 to 32 for a far one
+NOT_FAR = 46  # no far server hits a ball this large
 NEAR_PASS = 28  # receptions and bumps; near and far overlap, so it only counts a little
 TOWARD_CAMERA = 28  # px/frame downwards; an attack leaving faster than this comes from the far side
 # Frames of 1/30 s, whatever the frame rate of the video
@@ -38,9 +40,17 @@ CLEARLY = 1  # a ball that ends a rally was received, not just landed, if that f
 RECEIVED = 4  # own score of a surely received ball, which counts without a serve if it is set next
 AT_BALL, SURE_SIDE = 0.05, 0.99  # body heights from the ball, and how sure the side of everybody that close must be to see an overpass
 QUICK_SET = 55  # frames; a ball set this soon after a reception was passed to the setter, whoever stands behind them
-NEXT_SERVE = 450  # frames; after an ace the next serve came 260 to 315 later, and with a longer gap a rally may be missing between
+NEXT_SERVE = 450  # frames from one serve to the next in videos without the breaks; if it is longer, a rally may be missing between
 TOUCH_BONUS = 1  # above 0 finds more touches and more false ones
 SETTINGS = Path(__file__).parents[1] / "models" / "rally.json"
+
+
+def one_rally(serves):
+    """How many frames after a serve the next one comes at most if no rally was missed between; serves: their frames.
+
+    After an ace it comes sooner than usual, and how soon that is depends on whether the breaks are cut out.
+    """
+    return 1.25 * float(np.median(np.diff(serves))) if len(serves) > 5 else NEXT_SERVE
 
 
 def same_team_table():
@@ -91,6 +101,8 @@ class Rally:
             score[SERVE, 1] += 2
         if touch.get("leaves"):  # a server bouncing or tossing the ball keeps it close
             distance, growth = touch["leaves"]
+            if touch.get("tossed") and touch.get("far_server") is not False and distance > 6 and growth > 0.95 and touch["size"] < NOT_FAR:
+                score[SERVE, 1] += HIGH_TOSS  # a jump serve, hit toward the camera
             score[SERVE] -= 4 * np.array([growth > 0.93, distance < 5])
         score[0] = -np.inf
         return score
@@ -124,6 +136,7 @@ class Rally:
         reach: people near the ball, nearest first; side goes from 1 (surely near) to -1 (far).
         leaves, arrives: ball_tracking.travel after and before it; left out if unknown.
         stopped, bounced: ball_tracking.stopped_or_bounced; left out if unknown.
+        tossed: ball_tracking.tossed_high; left out if unknown.
         far_server: whether one of them is behind the far end line; left out if unknown.
         """
         kinds = len(KINDS)
@@ -250,12 +263,12 @@ class Rally:
 
         That team won the point then, so the ball was received badly, even if it was not seen.
         """
-        found = []
+        found, limit = [], one_rally([touch["frame"] for touch, kind, _ in story if kind == "serve"])
         for i, (touch, kind, team) in enumerate(story):
             found.append((touch, kind, team))
             following, landed = next(((later, story[i + 1:j]) for j, later in enumerate(story) if j > i and later[1] == "serve"), (None, []))
             if (kind == "serve" and touch["features"][TOSSED] and following and following[2] == team
-                    and following[0]["frame"] - touch["frame"] <= NEXT_SERVE and all(what == "floor" for _, what, _ in landed)):
+                    and following[0]["frame"] - touch["frame"] <= limit and all(what == "floor" for _, what, _ in landed)):
                 at = min([touch["frame"] + SERVE_FLIGHT // 2, *(ball["frame"] - 1 for ball, _, _ in landed)])
                 found.append(({"frame": at, "reach": []}, "reception", SIDES[team == "near"]))
         return found

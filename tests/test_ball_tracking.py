@@ -1,12 +1,13 @@
 """Run: python tests/test_ball_tracking.py"""
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "src"))
 import ball_tracking
-from ball_tracking import BallTracker, ball_height, bounced_straight, contact, court_position, ends_changed, find_receiver, hidden_touch, is_serve, kink_and_turn, order_corners, side_of, stopped_or_bounced, stripes, strongest, travel
+from ball_tracking import BallTracker, ball_height, bounced_straight, contact, court_position, ends_changed, find_receiver, hidden_touch, is_serve, kink_and_turn, order_corners, side_of, stopped_or_bounced, stripes, strongest, tossed_high, travel
 from rally import KINDS, Rally
 from reception import per_player
 
@@ -289,6 +290,15 @@ def test_travel():
     assert travel(path, 60, 1) is None
 
 
+def test_tossed_high():
+    toss = [(i, 600, 450 - 300 * np.sin(np.pi * max(i, 0) / 45), 32) for i in range(-20, 40)]
+    assert tossed_high(toss, 39)
+    assert not tossed_high([(i, x + 12 * i, y, size) for i, x, y, size in toss], 39)  # a set to someone else
+    assert not tossed_high([(i, x, 450 - (450 - y) / 4, size) for i, x, y, size in toss], 39)  # only played with
+    assert not tossed_high([(i, x + 20 * min(i, 0), y, size) for i, x, y, size in toss], 39)  # a high ball in a rally
+    assert not tossed_high([], 39)
+
+
 def test_rally():
     serve, reception = (10, ["serve"], 0), (35, ["reception", "bump"], 1)
     assert rally_of() == []
@@ -393,6 +403,14 @@ def test_court_position():
         assert abs(x) < 0.5 and abs(y - metres) < 0.5, (pixel, x, y)
 
 
+def test_served():
+    story = [(1000 * i, "serve", side) for i, side in enumerate(["near", "far", "near", "far"])]
+    tracker = SimpleNamespace(court_corners=[1], story=story, final_grades=dict, end_changes=list, team_at=lambda frame, side: side,
+                              server_of=lambda frame, side: {0: 7, 2000: 12}.get(frame))
+    counts = {team: {number: count["Serves"] for number, count in players.items()} for team, players in BallTracker.served(tracker).items()}
+    assert counts == {"near": {"All": 2, 7: 1, 12: 1}, "far": {"All": 2, None: 2}}
+
+
 if __name__ == "__main__":
     test_search_window()
     test_out_of_frame()
@@ -403,6 +421,7 @@ if __name__ == "__main__":
     test_video_ends_after_reception()
     test_frame_rates()
     test_travel()
+    test_tossed_high()
     test_hidden_touch()
     test_rallies()
     test_ends_changed()
@@ -415,4 +434,5 @@ if __name__ == "__main__":
     test_side_of()
     test_is_serve()
     test_court_position()
+    test_served()
     print("ok")

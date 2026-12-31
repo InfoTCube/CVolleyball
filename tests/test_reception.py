@@ -5,7 +5,7 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "src"))
-from reception import COURT, came_down, camera_matrix, count_serves, fly, grade, judge_serves, per_player, summary, to_pixels
+from reception import COURT, came_down, camera_matrix, count_serves, fill_servers, fly, grade, judge_serves, per_player, summary, to_pixels
 
 CORNERS = [(148, 997), (1743, 1001), (1243, 460), (540, 449)]  # tests/ex1.png
 
@@ -77,6 +77,9 @@ def test_serves():
     assert count_serves([row[2:] for row in rows if row[1] == "near"]) == {
         "Serves": 4, "Ace": 1, "Good": 0, "In play": 1, "Error": 2, "Unsure": 0}
     assert judge_serves(story, receptions, {400: "Ace"})[1][2:] == ("Ace", False)  # the next server disagrees
+    slow = [(1000 * i, "serve", "near") for i in range(8)]  # with the breaks left in, the next serve comes later
+    assert {row[2:] for row in judge_serves(slow, {})[:-1]} == {("Ace", True)}
+    assert judge_serves([*slow, (9500, "serve", "near")], {})[7][2:] == ("Ace", False)  # but not this late
     assert judge_serves(story[:2], {}, {}, [400])[0][2:] == ("In play", False)  # a new set says nothing about the last point
     assert [came_down(4, 17, "near"), came_down(4, 17.9, "near"), came_down(4, 19, "near"), came_down(4, 7, "near"), came_down(4, 7, "far")] == [
         "Ace", None, "Error", "Error", "Ace"]
@@ -88,10 +91,22 @@ def test_summary():
     assert summary([]) == "0 receptions"
 
 
+def test_fill_servers():
+    def filled(*runs):  # the other team serves once in between
+        return fill_servers([one for run in runs for one in [*(("A", 0, n) for n in run), ("B", 0, None)]])
+
+    assert fill_servers([("A", 0, n) for n in (7, None, 7, None)]) == [7, 7, 7, None]  # a serve in between may have been missed
+    order = filled([7], [6], [16], [10], [77], [5], [7], [None, None], [16])
+    assert order[14:16] == [6, 6]  # who is always between 7 and 16
+    assert filled([7], [6], [16], [7], [18], [16], [7], [None], [16])[14] is None  # 6 was substituted once: unclear
+    assert filled([7], [6], [16], [7], [None])[8] is None and filled([7, None, 6])[1] is None
+
+
 if __name__ == "__main__":
     test_camera()
     test_grade()
     test_summary()
     test_per_player()
     test_serves()
+    test_fill_servers()
     print("ok")
