@@ -3,6 +3,7 @@
 Tried on 26 marked videos, each without its own marks: 21 right to within 25 px, and most others with a poor fit.
 """
 import json
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import cv2
@@ -16,9 +17,12 @@ UNUSUAL = 0.006  # cost of a camera unlike those
 CORNERS = np.array([[0, 0, 0], [9, 0, 0], [9, 18, 0], [0, 18, 0]], float)
 ALONG = np.linspace(0.02, 0.98, 40)
 FLOOR_LINES = [np.c_[9 * ALONG, 0 * ALONG + y, 0 * ALONG] for y in (0, 6, 12, 18)] + [np.c_[0 * ALONG + x, 18 * ALONG, 0 * ALONG] for x in (0, 9)]
-NET_EDGES = [np.c_[9 * ALONG, 0 * ALONG + 9, 0 * ALONG + z] for z in (2.43, 1.43)]
-POINTS = np.concatenate(FLOOR_LINES + NET_EDGES)
+NETS = 2.43, 2.24  # metres, of men and women
 IMPORTANT = np.array([1.5, 1, 0.7, 1, 1.5, 1.5, 1.5, 0.7]) / 9.4  # of each of these lines
+
+
+def net_edges(height):
+    return [np.c_[9 * ALONG, 0 * ALONG + 9, 0 * ALONG + z] for z in (height, height - 1)]
 
 
 def project(cameras, points):
@@ -62,7 +66,13 @@ def slide_far_line(cameras):
 
 
 def fit_court(image):
-    """(corners in this picture of WIDTH x HEIGHT, how well they fit from 0 to 1)."""
+    """(corners in this picture of WIDTH x HEIGHT, how well they fit from 0 to 1), with the net that fits better."""
+    with ThreadPoolExecutor() as pool:
+        return max(pool.map(lambda net: fit_with_net(image, net), NETS), key=lambda found: found[1])
+
+
+def fit_with_net(image, net):
+    points = np.concatenate(FLOOR_LINES + net_edges(net))
     random = np.random.default_rng(0)
     usual = json.loads(USUAL.read_text())
     mean, spread = np.array(usual["mean"]), np.array(usual["cov"]) + np.diag([0.1, 0.02, 0.02, 0.02, 0.02, 0.005, 0.02]) ** 2
@@ -72,7 +82,7 @@ def fit_court(image):
     def score(cameras, blurred):
         total = []
         for some in np.array_split(cameras, len(cameras) // 1500 + 1):
-            x, y = np.round(project(some, POINTS)).astype(int).transpose(2, 0, 1)
+            x, y = np.round(project(some, points)).astype(int).transpose(2, 0, 1)
             inside = (x >= 0) & (x < WIDTH) & (y >= 0) & (y < HEIGHT)
             x, y, floor = x.clip(0, WIDTH - 1), y.clip(0, HEIGHT - 1), len(FLOOR_LINES) * len(ALONG)
             hits = np.concatenate([blurred[0][y[:, :floor], x[:, :floor]], blurred[1][y[:, floor:], x[:, floor:]]], 1) * inside

@@ -127,7 +127,7 @@ Most important first. Frame numbers are from the hand-marked clips.
 6. **Change of ends:** only noticed if the teams' shirts look clearly different, sometimes a rally too early or late, and live only after a few rallies, so until then names can be from the wrong team.
 7. **Overhand or underhand:** a high bump can be called a set (Radom 392, Poznań 639). Seeing the arms (pose detection) would settle it.
 8. **End of a rally:** the ball landing is seen in only about a third of the cases; otherwise the rally ends when nobody touches it any more.
-9. **Court corners:** found right in 21 of 26 videos. A camera off to the side or a lens that bends the lines still needs 4 clicks, and so can a women's match, as the net is taken to be 2.43 m high.
+9. **Court corners:** found right in 21 of 26 videos. A camera off to the side or a lens that bends the lines still needs 4 clicks. The nets of men and women are both tried; for women this was only checked on one match.
 10. **Other formats:** the limits are in pixels, so only 1080p from behind the court works well. Below about 20 FPS there are too few frames to find touches.
 11. **Reception grades on the far side:** the low camera makes the distance from the net uncertain there, by up to about a metre, so a grade can be one step off.
 12. **More marked rallies:** 19 clips are few to learn from, especially blocks.
