@@ -277,7 +277,7 @@ def rally_of(*touches):
         frame, looks_like, side, size, falling, far_server, leaves, arrives, tossed = *touch, *(25, 0, None, None, None, 0)[len(touch) - 3:]
         features = [0] * 5 + [falling / 20] + [0] * 5 + [tossed] + [3.0 * (kind in looks_like) for kind in KINDS]
         rally.add({"frame": frame, "size": size, "features": features, "reach": [(0, side, None)] if side else [],
-                   "far_server": far_server, "leaves": leaves, "arrives": arrives})
+                   "far_server": far_server, "arrives": arrives, **({} if leaves is None else {"leaves": leaves or None})})
     return [(touch["frame"], kind, team) for touch, kind, team in rally.story()]
 
 
@@ -312,6 +312,12 @@ def test_rally():
     assert rally_of(serve, reception, (95, ["set"], -1), (125, ["attack"], 0))[1:3] == [(35, "reception", "near"), (95, "set", "far")]
     # A quick set never is: there the setter jumps in front of an opponent
     assert rally_of(serve, reception, (80, ["set"], -1), (110, ["attack"], 0))[1:3] == [(35, "reception", "near"), (80, "set", "near")]
+    # unless the ball falls right after it: then the opponent hit the overpass back; a flat set falls a little
+    assert rally_of(serve, reception, (80, ["set"], -1, 25, 1))[2:] == [(80, "set", "near")]
+    assert rally_of(serve, reception, (80, ["set"], -1, 25, 30))[2:] == [(80, "attack", "far")]
+    # the ball was not seen after it, so the one that served is not at the far side
+    assert rally_of((10, ["serve"], 0, 36))[0][2] == "near" and rally_of((10, ["serve"], 0, 34, 0, None, (9, 1.2)))[0][2] == "far"
+    assert rally_of((10, ["serve"], 0, 34, 0, None, ()))[0][2] == "near"
     # the same team serves again although nobody was seen playing its serve: a lost reception, but not if the others serve
     ace, again = (400, ["serve"], 1, 45, 0, False, None, None, 1), (690, ["serve"], 1, 45)
     assert rally_of(ace, again) == [(400, "serve", "near"), (430, "reception", "far"), (690, "serve", "near")]

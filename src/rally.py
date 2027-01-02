@@ -13,6 +13,7 @@ KINDS = ["none", "serve", "reception", "bump", "set", "attack", "block", "floor"
 SERVE, RECEPTION, BLOCK = (KINDS.index(kind) for kind in ("serve", "reception", "block"))
 FALLING = 5  # in the features: how fast the ball moves down after the touch, in 20 px/frame
 HIGH_TOSS = 4  # added to the score of a far serve after a high toss; 3 to 6 find about the same serves
+LOST_SERVE = 3  # taken from the score of a far serve after which the ball is not seen; 3 and 6 do the same
 TOSSED = 11  # and whether it looks like a toss and a serve
 SIDES = ["near", "far"]
 NO_TEAM = ("floor", "other")
@@ -39,6 +40,7 @@ FOLLOWED, NOT_FOLLOWED = 1, -2  # something always happens after a reception, at
 CLEARLY = 1  # a ball that ends a rally was received, not just landed, if that fits this much better; less took serves into the net
 RECEIVED = 4  # own score of a surely received ball, which counts without a serve if it is set next
 AT_BALL, SURE_SIDE = 0.05, 0.99  # body heights from the ball, and how sure the side of everybody that close must be to see an overpass
+HIT_BACK = 4  # px/frame downwards after a touch that looks like a set; real sets had at most 0.7, the 4 overpasses hit back at least 7.7
 QUICK_SET = 55  # frames; a ball set this soon after a reception was passed to the setter, whoever stands behind them
 NEXT_SERVE = 450  # frames from one serve to the next in videos without the breaks; if it is longer, a rally may be missing between
 TOUCH_BONUS = 1  # above 0 finds more touches and more false ones
@@ -104,6 +106,8 @@ class Rally:
             if touch.get("tossed") and touch.get("far_server") is not False and distance > 6 and growth > 0.95 and touch["size"] < NOT_FAR:
                 score[SERVE, 1] += HIGH_TOSS  # a jump serve, hit toward the camera
             score[SERVE] -= 4 * np.array([growth > 0.93, distance < 5])
+        elif "leaves" in touch:
+            score[SERVE, 1] -= LOST_SERVE
         score[0] = -np.inf
         return score
 
@@ -134,7 +138,7 @@ class Rally:
         """Add the next possible touch: {frame, size, features, reach: [(distance, side, box)]}.
 
         reach: people near the ball, nearest first; side goes from 1 (surely near) to -1 (far).
-        leaves, arrives: ball_tracking.travel after and before it; left out if unknown.
+        leaves, arrives: ball_tracking.travel after and before it, None if the ball was hardly seen; left out if unknown.
         stopped, bounced: ball_tracking.stopped_or_bounced; left out if unknown.
         tossed: ball_tracking.tossed_high; left out if unknown.
         far_server: whether one of them is behind the far end line; left out if unknown.
@@ -250,7 +254,9 @@ class Rally:
             if playing:
                 if team and kind != "serve" and rallies and rallies[-1][1] == "reception":
                     at_ball = [side for distance, side, _ in touch["reach"] if distance <= AT_BALL]
-                    if kind == "set" and touch["frame"] - rallies[-1][0]["frame"] <= QUICK_SET:
+                    if kind == "set" and touch["features"][FALLING] * 20 > HIT_BACK:  # an opponent hit the pass back at the net
+                        kind, team = "attack", SIDES[rallies[-1][2] == "near"]
+                    elif kind == "set" and touch["frame"] - rallies[-1][0]["frame"] <= QUICK_SET:
                         team = rallies[-1][2]
                     elif at_ball and abs(sum(at_ball)) >= SURE_SIDE * len(at_ball):
                         team = SIDES[at_ball[0] < 0]  # teams mostly play on after a reception, but not if only an opponent is there
